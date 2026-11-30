@@ -1,0 +1,39 @@
+# Server ops — 状态变更类运维通道（与 diagnose-network 的只读契约严格分离）。
+#
+# ⚠️ 这里的 script 输入等价于服务器 root shell。仓库写权限 = 服务器 root。
+# 只在明确需要改服务器状态时 dispatch（停/启服务、卸载 agent、unban IP 等）；
+# 看状态一律走 Diagnose network。
+#
+# Secrets（与 deploy 共用）：HOST / USERNAME / SSH_KEY / PORT
+
+name: Server ops
+
+on:
+  workflow_dispatch:
+    inputs:
+      script:
+        description: 'Root shell script to run on the server'
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: server-ops
+  cancel-in-progress: false
+
+jobs:
+  run:
+    name: Run ops script (state-changing)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Run script on server
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ secrets.HOST }}
+          username: ${{ secrets.USERNAME }}
+          key: ${{ secrets.SSH_KEY }}
+          port: ${{ secrets.PORT || 22 }}
+          script: ${{ inputs.script }}
+          timeout: 30s
+          command_timeout: 10m
