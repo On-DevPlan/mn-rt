@@ -145,6 +145,27 @@ jobs:
             docker events --since 240h --until 1s --filter 'event=die' 2>/dev/null | grep remotetype_server | head -2
 
             echo
+            echo "############ 8. 击杀者锁定（只读）"
+            echo "-- A. 完整 docker 事件链（近 5m：kill/die/stop/exec_create）"
+            docker events --since 5m --until 1s 2>/dev/null | grep -E "container (kill|die|stop|restart|exec_create)" | tail -30
+            echo "-- B. systemd-oomd 与全量 journal 的 kill 记录（21:25 起）"
+            journalctl -u systemd-oomd --since today --no-pager 2>/dev/null | tail -8
+            journalctl --since "21:25" --no-pager 2>/dev/null | grep -iE "oom|sigkill|main process|killed" | grep -v audit | tail -25
+            echo "-- C. auditd 在不在（在的话能直接看到 kill 发送者）"
+            auditctl -l 2>/dev/null; systemctl is-active auditd 2>/dev/null
+            echo "-- D. 高 CPU 进程 + 看门狗形进程"
+            ps auxww --sort=-%cpu | head -8
+            ps auxww | grep -iE "watch|guard|monitor|scan" | grep -v grep | head -15
+            echo "-- E. 全部容器现状 + 谁挂了 docker.sock（挂了的容器可以杀兄弟容器）"
+            docker ps -a --format 'table {{.Names}}\t{{.Status}}\t{{.RunningFor}}'
+            docker ps -a --format '{{.Names}}' | while read c; do docker inspect -f "$c mounts={{range .Mounts}}{{.Source}}->{{.Destination}} {{end}}" "$c" 2>/dev/null; done
+            echo "-- F. 最近登录（机器有没有被陌生 IP 登过）"
+            last -15 2>/dev/null | head -17
+            grep "Accepted" /var/log/auth.log 2>/dev/null | tail -8
+            echo "-- G. hostguard 今天动过的文件（无订阅也看它实际在干什么）"
+            find /usr/local/hostguard -type f -mmin -1440 2>/dev/null | head -20
+
+            echo
             echo "############ 结论怎么读"
             echo "1 通 2 不通 → 容器网络问题（ip_forward / FORWARD 链 / docker bridge 配置）"
             echo "1 不通        → 主机层问题（云安全组出方向 / 上游路由 / 目标侧限制），与 docker 无关"
