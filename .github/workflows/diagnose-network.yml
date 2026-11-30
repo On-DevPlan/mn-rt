@@ -105,8 +105,37 @@ jobs:
             curl -m 10 -sS http://127.0.0.1:8790/auth/oidc/config 2>/dev/null | head -c 400; echo
 
             echo
+            echo "############ 6. 137 崩溃循环取证（只读）"
+            echo "-- A. 两个 137 容器的死亡记录"
+            for c in remotetype_server guardian_radar_api dataweb-web-1 dataweb-api-1 mn_ws_server; do
+              docker inspect -f "== $c == exit={{.State.ExitCode}} oomkilled={{.State.OOMKilled}} restarts={{.RestartCount}} started={{.State.StartedAt}} finished={{.State.FinishedAt}}" "$c" 2>/dev/null || echo "== $c == 不存在"
+            done
+            echo "-- B. remotetype_server 死前日志（最后 50 行）"
+            docker logs remotetype_server --tail 50 2>&1 | tail -50
+            echo "-- C. guardian_radar_api 死前日志（最后 15 行）"
+            docker logs guardian_radar_api --tail 15 2>&1 | tail -15
+            echo "-- D. 内核层记录（oom / killed process / segfault）"
+            dmesg -T 2>/dev/null | grep -iE "oom|out of memory|killed process|segfault" | tail -8
+            journalctl -k --since "3 hours ago" --no-pager 2>/dev/null | grep -iE "oom|killed process" | tail -8
+            echo "-- E. docker die 事件节奏（近 6h：首条 + 末条 + 总数）"
+            docker events --since 6h --until 1s --filter 'event=die' 2>/dev/null > /tmp/diag_die.log
+            grep -c remotetype_server /tmp/diag_die.log | sed 's/^/remotetype die count(6h): /'
+            grep remotetype_server /tmp/diag_die.log | head -2
+            grep remotetype_server /tmp/diag_die.log | tail -2
+            echo "-- F. 定时任务 / 看门狗"
+            crontab -l 2>/dev/null | tail -10
+            ls /etc/cron.d/ 2>/dev/null
+            systemctl list-timers --no-pager --plain 2>/dev/null | head -12
+            echo "-- G. 宿主级安全 agent（华为 HSS / 阿里 aegis 等会自动杀进程）"
+            ps aux | grep -iE "hostguard|hss|aegis|yundun|sgagent|barad" | grep -v grep | head -6
+            echo "-- H. 当前内存 TOP8"
+            ps aux --sort=-rss | head -9 | awk '{printf "%-10s %6s %6s %s\n", $1, $4"%", $6/1024"MB", $11}'
+
+            echo
             echo "############ 结论怎么读"
             echo "1 通 2 不通 → 容器网络问题（ip_forward / FORWARD 链 / docker bridge 配置）"
             echo "1 不通        → 主机层问题（云安全组出方向 / 上游路由 / 目标侧限制），与 docker 无关"
             echo "1 通 2 通 但服务端仍报 idpAvailable=false → 服务端自己的问题，去看它报的 idpError"
+            echo "第 6 节：137=SIGKILL 且 oomkilled=false → 宿主机上有东西在杀容器（云安全 agent /"
+            echo "看门狗脚本 / 人工）；B 里死前日志若无异常即外部击杀；D 有 oom 记录则是内核干的"
             echo "（本 workflow 不修改任何状态；要改请单独确认后再做）"
