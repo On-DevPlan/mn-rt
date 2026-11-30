@@ -132,6 +132,19 @@ jobs:
             ps aux --sort=-rss | head -9 | awk '{printf "%-10s %6s %6s %s\n", $1, $4"%", $6/1024"MB", $11}'
 
             echo
+            echo "############ 7. hostguard（华为 HSS）击杀证据提取（只读）"
+            echo "-- A. hostguard 目录结构"
+            ls /usr/local/hostguard/ 2>/dev/null
+            echo "-- B. hostguard 近 24h 改动的日志文件"
+            find /usr/local/hostguard -name "*.log" -mmin -1440 2>/dev/null | head -10
+            echo "-- C. hostguard 日志里的查杀/隔离/恶意记录（今天的）"
+            find /usr/local/hostguard -name "*.log" -mmin -1440 2>/dev/null | head -5 | xargs grep -hiE "isolat|quarant|kill|detect|alarm|查杀|隔离|恶意" 2>/dev/null | tail -25
+            echo "-- D. guardian_radar_api die 事件节奏（近 1h 首/末条）"
+            docker events --since 1h --until 1s --filter 'event=die' 2>/dev/null | grep guardian_radar_api | sed -n '1p;$p'
+            echo "-- E. remotetype_server 历史首次 die（10 天窗口，判断是否早有前科）"
+            docker events --since 240h --until 1s --filter 'event=die' 2>/dev/null | grep remotetype_server | head -2
+
+            echo
             echo "############ 结论怎么读"
             echo "1 通 2 不通 → 容器网络问题（ip_forward / FORWARD 链 / docker bridge 配置）"
             echo "1 不通        → 主机层问题（云安全组出方向 / 上游路由 / 目标侧限制），与 docker 无关"
