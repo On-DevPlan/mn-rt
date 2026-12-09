@@ -530,6 +530,72 @@ function placeholderUrlReason(url) {
   return null;
 }
 
+// ── 旧服务端地址迁移（2026-12-09 服务器搬迁：华为云 1.94 → 腾讯云 43.143）──────
+// 搬迁后旧机服务已停，但各设备配置里持久化的 url / serverHttp、accounts 表的
+// key（"<serverHttp>::<userId>"）、deviceIds 的 key、activeAccount 指针全都还指向
+// 旧机，且这些持久化值的优先级高于内置默认——升级新版也照样连旧机（ECONNREFUSED）。
+// 这里提供扫查 + 应用两步（纯函数，交互确认放在 CLI 层）：键和值都要换——accounts
+// 的 key 是 object key，JSON.stringify 的 replacer 够不着它，必须重建对象。
+
+const LEGACY_SERVER_HOST = '1.94.101.189';
+const MIGRATED_SERVER_HOST = '43.143.58.89';
+
+/** 递归替换字符串值与对象键里的旧主机名；stats 累计命中 { values, keys }。 */
+function migrateHostDeep(value, stats) {
+  if (typeof value === 'string') {
+    if (value.includes(LEGACY_SERVER_HOST)) {
+      stats.values += 1;
+      return value.split(LEGACY_SERVER_HOST).join(MIGRATED_SERVER_HOST);
+    }
+    return value;
+  }
+  if (Array.isArray(value)) return value.map((v) => migrateHostDeep(v, stats));
+  if (value && typeof value === 'object') {
+    const out = {};
+    for (const k of Object.keys(value)) {
+      let nk = k;
+      if (k.includes(LEGACY_SERVER_HOST)) {
+        stats.keys += 1;
+        nk = k.split(LEGACY_SERVER_HOST).join(MIGRATED_SERVER_HOST);
+      }
+      out[nk] = migrateHostDeep(value[k], stats);
+    }
+    return out;
+  }
+  return value;
+}
+
+/**
+ * 扫描配置文件里的旧服务端地址。
+ * @returns {{file: string, stats: {values: number, keys: number}, next: object}|null}
+ *   null = 没有旧地址（快速路径，一次读盘）；文件读不到 / 解析不了也返回 null——
+ *   看不懂的文件绝不碰。
+ */
+function findLegacyServerAddress() {
+  let raw;
+  try {
+    raw = fs.readFileSync(configFile(), 'utf8');
+  } catch {
+    return null;
+  }
+  if (!raw.includes(LEGACY_SERVER_HOST)) return null;
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  const stats = { values: 0, keys: 0 };
+  const next = migrateHostDeep(parsed, stats);
+  if (stats.values + stats.keys === 0) return null;
+  return { file: configFile(), stats, next };
+}
+
+/** 把迁移后的配置整份原子写回（只在用户确认后由 CLI 层调用）。 */
+function applyLegacyServerMigration(next) {
+  writeConfigFile(next);
+}
+
 function loadConfig(flags = {}) {
   const file = readConfigFile();
   const env = process.env;
@@ -586,7 +652,15 @@ function loadConfig(flags = {}) {
     deviceName: flags.deviceName ?? env.REMOTETYPE_DEVICE_NAME ?? file.deviceName
       ?? (os.hostname() || 'pc'),
     authUser: file.authUser || null,
-    serverHttp: flags.serverHttp ?? env.REMOTETYPE_SERVER_HTTP
+    // ── serverHttp 优先级 ─────────────────────────────────────────────────
+    // 显式 --url 必须把 serverHttp 一起带过去：持久化的 file.serverHttp 是
+    // 「上次连的」，用户这次点名 --url 就是「这次要连的」。旧值挡在中间时，
+    // `auth login --url ws://新地址/ws` 会照旧打向旧持久化地址（帮助页写的
+    // 「默认从 --url 推导」根本轮不到执行）——2026-12-09 服务器迁移期，另一台
+    // 已登录设备真实踩到：--url 指了新机，登录却 ECONNREFUSED 旧机。
+    serverHttp: flags.serverHttp
+      ?? (typeof flags.url === 'string' && flags.url ? httpBaseFromWs(flags.url) : null)
+      ?? env.REMOTETYPE_SERVER_HTTP
       ?? file.serverHttp ?? httpBaseFromWs(url),
     // 文本中 '\n' 的换行方式（透传 rust 的 enter_mode）：
     //   'raw'（默认）旧行为；'enter' 单击 Enter；'shift_enter' 敲 Shift+Enter。
@@ -635,5 +709,10 @@ module.exports = {
   resolveEnterMode,
   httpBaseFromWs,
   placeholderUrlReason,
+  findLegacyServerAddress,
+  applyLegacyServerMigration,
+  migrateHostDeep,
+  LEGACY_SERVER_HOST,
+  MIGRATED_SERVER_HOST,
   DEFAULT_SERVE_URL,
 };

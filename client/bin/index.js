@@ -25,6 +25,7 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const readline = require('readline');
 
 const { AgentManager } = require('../lib/agent');
 const { MessageQueue } = require('../lib/queue');
@@ -41,6 +42,7 @@ const {
   loadConfig, parseArgs, resolveEnterMode, saveConnectionConfig, clearAuthCredentials,
   readConfigFile, placeholderUrlReason, DEFAULT_SERVE_URL,
   ensureClientId, generateClientId, saveAuthAccount, switchActiveAccount,
+  findLegacyServerAddress, applyLegacyServerMigration,
 } = require('../lib/config');
 const accountsLib = require('../lib/accounts');
 const { maybeUpdateCheck } = require('../lib/update-check');
@@ -1624,6 +1626,59 @@ async function cmdInstallDriver(cfg, flags = {}) {
   }
 }
 
+// ============================ 旧服务端地址迁移 ============================
+
+/** 问一次 Y/n（与 update-check 同款约束：Enter=是；超时 / stdin 关闭=否）。 */
+function promptYesNo(question, timeoutMs) {
+  return new Promise((resolve) => {
+    if (!process.stdin.readable) return resolve(false);
+    const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+    let done = false;
+    const finish = (val) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      rl.close();
+      resolve(val);
+    };
+    const timer = setTimeout(() => {
+      process.stdout.write('\n');
+      finish(false);
+    }, timeoutMs);
+    rl.once('close', () => finish(false));
+    rl.question(question, (answer) => {
+      finish(/^\s*[yY]\s*$/.test(answer || ''));
+    });
+  });
+}
+
+/**
+ * 配置里还指向旧服务器（1.94.101.189，2026-12-09 已迁 43.143.58.89，旧机服务已停）
+ * 时，征得确认后整份迁移。必须在 loadConfig 之前跑：迁移不落定，cfg.url /
+ * cfg.serverHttp 会一直被旧持久化值压住（优先级高于内置默认），连接直接
+ * ECONNREFUSED——帮 `--url` 临时救场之外的正路。
+ *
+ * 确认式而非静默：改的是「连哪台服务器」，这个决定必须让人看见并点头——
+ * 被指到假服务器的设备会出示 deviceToken、并接受假服务端下发的会话密钥，
+ * 是这类客户端信任级别最高的重定向。
+ */
+async function maybeMigrateServerAddress() {
+  const found = findLegacyServerAddress();
+  if (!found) return;
+  const { file, stats, next } = found;
+  const total = stats.values + stats.keys;
+  say(`${C.yellow}! 配置里还留着旧服务端地址 ${'1.94.101.189'}（服务已迁往 43.143.58.89，旧机已停机）${C.reset}`);
+  say(`${C.dim}  配置文件：${file}${C.reset}`);
+  say(`${C.dim}  将替换其中 ${total} 处地址；登录凭据与账号记录原样保留，只是改指向${C.reset}`);
+  const yes = await promptYesNo(`${C.bold}  改为 43.143.58.89？${C.reset}(Y/n，15s 无输入跳过) > `, 15 * 1000);
+  if (!yes) {
+    say(`${C.dim}已跳过，本次仍按旧地址连接（会失败）。重跑本命令可再确认，或手动编辑配置文件${C.reset}`);
+    return;
+  }
+  applyLegacyServerMigration(next);
+  say(`${C.green}✓ 已迁移 ${total} 处：1.94.101.189 → 43.143.58.89${C.reset}`);
+}
+
 // ============================ main ============================
 
 async function main() {
@@ -1653,6 +1708,9 @@ async function main() {
     await noticeUpdate();
     return undefined;
   }
+
+  // 迁移先于 loadConfig：旧地址不落定，cfg 里 url/serverHttp 全是旧持久化值
+  await maybeMigrateServerAddress();
 
   const cfg = loadConfig(flags);
 

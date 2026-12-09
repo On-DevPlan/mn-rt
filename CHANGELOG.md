@@ -5,6 +5,24 @@
 
 本文件自 v0.6.1 起维护；此前版本由 git tag / commit 历史回溯补录。
 
+## [0.9.7] — 2026-12-09
+
+### fix(config): 显式 --url 压过持久化旧 serverHttp + 旧服务端地址确认式迁移
+
+现象（迁移期另一台已登录设备真实踩到）：`auth login --url ws://43.143.58.89:8790/ws`
+仍打向旧机 ECONNREFUSED——帮助页写「serverHttp 默认从 --url 推导」，但优先级链里
+持久化的 `file.serverHttp` 排在推导之前，旧值存在时推导永远轮不到。
+
+- **loadConfig**：显式 `--url` 时 serverHttp 直接从它推导，插在 env 与
+  `file.serverHttp` 之前；`--server-http` 仍最优先，无 `--url` 时行为逐字节不变。
+- **确认式旧地址迁移**：任何命令启动前扫配置（url / serverHttp / accounts 键 /
+  deviceIds 键 / activeAccount），检出 `1.94.101.189` 就展示替换处数并 Y/n 确认
+  （15s 无输入跳过、非 TTY 跳过、解析不了的文件不碰），确认后整份原子重写——
+  凭据与账号记录原样保留，只改指向。改「连哪台服务器」是这类客户端信任级别
+  最高的重定向（设备会向新地址出示 deviceToken、接受它下发的会话密钥），
+  所以是确认式而非静默式。
+- 修 0.9.5 起一直红着的默认地址断言（DEFAULT_SERVE_URL 已改新机，测试没跟上）。
+
 ## [0.9.6] — 2026-12-09
 
 ### fix(update-check): 裸命令 / --help / --version 也提示新版本——本地安装遮蔽不再静默

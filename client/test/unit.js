@@ -1688,8 +1688,9 @@ test('内置默认服务地址必须是一个真能连的地址（不得是脚�
     `默认服务地址仍是占位值：${DEFAULT_SERVE_URL}`);
   assert.ok(!/example\.(com|net|org)|\.test$|\.invalid$/i.test(DEFAULT_SERVE_URL),
     '默认值不得落在保留域上');
-  // 更要紧的是：默认值推导出的 HTTP 基址得是真的那台部署机（auth login 走 HTTP）
-  assert.equal(httpBaseFromWs(DEFAULT_SERVE_URL), 'http://1.94.101.189:8790');
+  // 更要紧的是：默认值推导出的 HTTP 基址得是真的那台部署机（auth login 走 HTTP）。
+  // 0.9.5 迁移默认地址时漏改了这行，测试从那版起一直红着——补上。
+  assert.equal(httpBaseFromWs(DEFAULT_SERVE_URL), 'http://43.143.58.89:8790');
 });
 
 test('placeholderUrlReason 认出占位/保留域，但放过 localhost 与真实 IP', () => {
@@ -2861,6 +2862,82 @@ test('img 事件走事件通道：不碰快照状态机，chunk 受理即 ACK，
   assert.strictEqual(acks.length, 4);
   // 非法 img 载荷被丢弃且报 duplicate
   assert.strictEqual(sendImg({ op: 'begin', id: 'bad', n: 1, size: 4 }, 106), 'duplicate');
+});
+
+// ================= serverHttp 优先级：显式 --url 必须压过持久化旧值 =================
+// 背景：2026-12-09 服务器迁移后，另一台已登录设备 `auth login --url ws://新机/ws`
+// 仍连旧机——旧持久化 serverHttp 挡在推导之前，帮助页写的「从 --url 推导」落空。
+
+test('loadConfig：--url 显式给出时 serverHttp 从它推导，不被 file.serverHttp 旧值压住', () => {
+  withTempHome(() => {
+    const { writeConfigFile, loadConfig, configFile } = require('../lib/config');
+    writeConfigFile({ url: 'ws://1.94.101.189:8790/ws', serverHttp: 'http://1.94.101.189:8790' });
+    const cfg = loadConfig({ url: 'ws://43.143.58.89:8790/ws' });
+    assert.strictEqual(cfg.url, 'ws://43.143.58.89:8790/ws');
+    assert.strictEqual(cfg.serverHttp, 'http://43.143.58.89:8790');
+    // loadConfig 只读：文件里的旧值不被顺手改掉（迁移/回写都是显式动作）
+    const saved = JSON.parse(fs.readFileSync(configFile(), 'utf8'));
+    assert.strictEqual(saved.serverHttp, 'http://1.94.101.189:8790');
+  });
+});
+
+test('loadConfig：--server-http 仍最优先；无 --url 时沿用 file.serverHttp', () => {
+  withTempHome(() => {
+    const { writeConfigFile, loadConfig } = require('../lib/config');
+    writeConfigFile({ url: 'ws://file-host:8790/ws', serverHttp: 'http://file-host:8790' });
+    assert.strictEqual(
+      loadConfig({ url: 'ws://new:8790/ws', serverHttp: 'http://other:9999' }).serverHttp,
+      'http://other:9999',
+    );
+    assert.strictEqual(loadConfig({}).serverHttp, 'http://file-host:8790');
+  });
+});
+
+// ================= 旧服务端地址迁移：扫查 + 应用 =================
+
+test('findLegacyServerAddress：url/serverHttp/账号表键/设备标识键 全部替换', () => {
+  withTempHome(() => {
+    const {
+      writeConfigFile, findLegacyServerAddress, applyLegacyServerMigration, readConfigFile,
+    } = require('../lib/config');
+    const legacyKey = 'http://1.94.101.189:8790::5';
+    writeConfigFile({
+      url: 'ws://1.94.101.189:8790/ws',
+      serverHttp: 'http://1.94.101.189:8790',
+      activeAccount: legacyKey,
+      accounts: { [legacyKey]: { serverHttp: 'http://1.94.101.189:8790', userId: 5, deviceToken: 'T' } },
+      deviceIds: { [legacyKey]: 'pc-abc123' },
+      keepMe: 'untouched',
+    });
+    const found = findLegacyServerAddress();
+    assert.ok(found, '应检出旧地址');
+    // 字符串值 4 处（url/serverHttp/activeAccount/条目 serverHttp）+ 对象键 2 处
+    assert.strictEqual(found.stats.values, 4);
+    assert.strictEqual(found.stats.keys, 2);
+    applyLegacyServerMigration(found.next);
+    const saved = readConfigFile();
+    assert.strictEqual(saved.url, 'ws://43.143.58.89:8790/ws');
+    assert.strictEqual(saved.serverHttp, 'http://43.143.58.89:8790');
+    const newKey = 'http://43.143.58.89:8790::5';
+    assert.ok(saved.accounts[newKey], 'accounts 键应重建（replacer 够不着 object key）');
+    assert.strictEqual(saved.accounts[newKey].deviceToken, 'T', '凭据原样保留');
+    assert.strictEqual(saved.deviceIds[newKey], 'pc-abc123');
+    assert.strictEqual(saved.activeAccount, newKey);
+    assert.strictEqual(saved.keepMe, 'untouched');
+    assert.strictEqual(JSON.stringify(saved).includes('1.94.101.189'), false);
+    // 迁移后再扫：快速路径返回 null
+    assert.strictEqual(findLegacyServerAddress(), null);
+  });
+});
+
+test('findLegacyServerAddress：干净配置 / 解析失败的文件 → null（不碰）', () => {
+  withTempHome(() => {
+    const { writeConfigFile, configFile, findLegacyServerAddress } = require('../lib/config');
+    writeConfigFile({ url: 'ws://43.143.58.89:8790/ws', serverHttp: 'http://43.143.58.89:8790' });
+    assert.strictEqual(findLegacyServerAddress(), null);
+    fs.writeFileSync(configFile(), '{ broken json', 'utf8');
+    assert.strictEqual(findLegacyServerAddress(), null);
+  });
 });
 
 run().then(() => {
