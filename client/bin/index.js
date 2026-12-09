@@ -110,7 +110,7 @@ ${C.bold}选项${C.reset}
   --version              显示版本
 
 ${C.bold}示例${C.reset}
-  npx remotetype auth login --url ws://1.94.101.189:8790/ws   # 统一登录，之后免配 key
+  npx remotetype auth login --url ws://43.143.58.89:8790/ws   # 统一登录，之后免配 key
   npx remotetype serve                                      # 登录过一次后直连
   npx remotetype serve --url ws://1.2.3.4:8790/ws --key MYKEY123   # 旧手动配对模式
   npx remotetype serve --plain                              # 旧普通模式（接收 /push 整句推送）

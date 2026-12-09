@@ -25,7 +25,7 @@ const accountsLib = require('./accounts');
  *
  * 现在指向真实部署，与 server/DEPLOY.md 的服务器档案、fr 的 kRemoteTypeServerUrl 同源。
  */
-const DEFAULT_SERVE_URL = 'ws://1.94.101.189:8790/ws';
+const DEFAULT_SERVE_URL = 'ws://43.143.58.89:8790/ws';
 
 /**
  * 脚手架时代遗留的占位地址。
