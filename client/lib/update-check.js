@@ -1,9 +1,15 @@
 'use strict';
 
 /**
- * 启动时自更新检查（仅 serve 命令路径调用）。
+ * 启动时自更新检查。
  *
- * 流程：查 npm registry 上的 latest → 本地落后则询问 → 同意则 npm 升级并以新版本重启。
+ * 两条路径：
+ *   - serve 命令：完整流程——查 npm registry latest → 本地落后则询问 → 同意则 npm 升级并以新版本重启；
+ *   - 裸命令 / --help / --version：notice-only 快速查（首选源单次尝试，最多 ~2s），
+ *     落后只打一行提示 + 给出**匹配本机安装方式**的升级命令，不提问不安装。
+ *     （这个口子是必须的：npx 优先用当前目录/全局里的既有安装，registry 出新版后
+ *     裸 `npx nx-rt` 会一直跑旧版且毫无提示——2026-12-09 服务器迁移时真实踩到。）
+ *
  * 设计要点：
  *   - registry 逐源尝试：NX_RT_REGISTRY → ~/.npmrc → 官方源 → npmmirror 镜像兜底
  *     （国内直连 npmjs 经常瞬断，镜像基本必通）；
@@ -116,6 +122,18 @@ async function fetchOnce(base) {
   }
 }
 
+/** 快速查 latest：逐源各试一次、不重试不等待（notice-only 场景，帮助页不能等太久）。
+ * 首选源（npmjs 直连）在国内经常贴着超时线抖动失败，必须留镜像兜底——实测
+ * npmjs ~1.9s vs npmmirror ~0.1s，只试首选源会高频静默跳过。 */
+async function fetchLatestQuick() {
+  const bases = npmRegistryBases();
+  for (const base of bases) {
+    const v = await fetchOnce(base);
+    if (v) return v;
+  }
+  return null;
+}
+
 /** 逐源查 latest：主源重试一次，其余源（含镜像兜底）各一次。 */
 async function fetchLatestVersion() {
   const bases = npmRegistryBases();
@@ -203,10 +221,16 @@ function respawnWith(pkgRoot, argv) {
 }
 
 /**
- * serve 前的自更新入口。返回值仅表示「是否已交接给新进程」，
- * 调用方拿到 true 后直接 return，不要继续起旧版 serve。
+ * 自更新入口。
+ *
+ * @param {object}  [opts]
+ * @param {object}  [opts.flags]     解析后的命令行 flags（认 --no-update-check）
+ * @param {string[]} [opts.argv]     原始 argv（重启时透传）
+ * @param {boolean} [opts.noticeOnly] 只提示不提问不安装（裸命令 / --help / --version 路径）
+ * @param {boolean} [opts.quick]      配合 noticeOnly：只用首选源单次尝试（最多 ~2s）
+ * @returns {Promise<boolean>} 是否已交接给新进程（true 时调用方直接 return，别继续跑旧版逻辑）
  */
-async function maybeUpdateCheck({ flags = {}, argv = [] } = {}) {
+async function maybeUpdateCheck({ flags = {}, argv = [], noticeOnly = false, quick = false } = {}) {
   if (flags.noUpdateCheck || process.env.NX_RT_NO_UPDATE_CHECK) return false;
   const pkgRoot = resolvePkgRoot();
   if (!pkgRoot) return false; // 仓库开发目录：不动
@@ -215,14 +239,25 @@ async function maybeUpdateCheck({ flags = {}, argv = [] } = {}) {
   const cached = readCache();
   let latest = cached && Date.now() - cached.at < CACHE_TTL_MS ? cached.version : null;
   if (!latest) {
-    latest = await fetchLatestVersion();
+    latest = quick ? await fetchLatestQuick() : await fetchLatestVersion();
     if (latest) writeCache(latest);
   }
   if (!latest) {
-    say(`${C.dim}版本检查未完成（网络不稳定），跳过${C.reset}`);
+    if (!noticeOnly) say(`${C.dim}版本检查未完成（网络不稳定），跳过${C.reset}`);
     return false;
   }
   if (!semverGt(latest, pkg.version)) return false;
+
+  if (noticeOnly) {
+    // 只报一行 + 给匹配本机安装方式的升级命令。关键点：npx 会优先用当前目录 /
+    // 全局里的既有安装，registry 出新版后裸 `npx nx-rt` 一直跑旧版——所以命令
+    // 必须按安装方式给（global 给 -g，local 给项目目录安装），外加一条
+    // `npx nx-rt@latest`（带版本意图的 spec 不吃本地遮蔽，总是解析到新版本）。
+    const global = await isGlobalInstall(pkgRoot);
+    const cmd = global ? `npm i -g ${PKG_NAME}@latest` : `npm i ${PKG_NAME}@latest`;
+    say(`${C.yellow}↺ 发现新版本 v${latest}${C.reset}${C.yellow}（当前 v${pkg.version}）——本机是${global ? '全局' : '本地'}安装，npx 用的就是它。升级：${C.bold}${cmd}${C.reset}${C.yellow}，或临时直跑 ${C.bold}npx ${PKG_NAME}@latest${C.reset}`);
+    return false;
+  }
 
   say(`${C.cyan}发现新版本 ${C.bold}v${latest}${C.reset}${C.cyan}（当前 v${pkg.version}），是否下载更新？${C.reset}${C.dim}[Y/n] 15s 内未输入则跳过${C.reset}`);
   const yes = await promptYesNo('> ', PROMPT_TIMEOUT_MS);

@@ -1632,11 +1632,26 @@ async function main() {
   const command = positional[0];
   const rest = positional.slice(1);
 
-  if (flags.version || command === 'version') return printVersion();
-  if (flags.help && !command) return printHelp();
+  // 帮助 / 版本页也做一次更新提示（notice-only 快速查，最多 ~2s，10 分钟缓存）。
+  // 背景：npx 优先用当前目录 / 全局里的既有安装，registry 出新版后裸 `npx nx-rt`
+  // 会一直跑旧版且毫无提示——只有在这些路径上提示，用户才撞得到。
+  const noticeUpdate = () => maybeUpdateCheck({ flags, noticeOnly: true, quick: true });
+
+  if (flags.version || command === 'version') {
+    printVersion();
+    await noticeUpdate();
+    return undefined;
+  }
+  if (flags.help && !command) {
+    printHelp();
+    await noticeUpdate();
+    return undefined;
+  }
   if (!command) {
     // 裸命令 = 显示帮助（0.7.6 起不再隐式 serve；连接请显式跑 npx nx-rt serve）
-    return printHelp();
+    printHelp();
+    await noticeUpdate();
+    return undefined;
   }
 
   const cfg = loadConfig(flags);
