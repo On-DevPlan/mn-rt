@@ -8,11 +8,20 @@ GitHub Actions 自动部署（`.github/workflows/deploy.yml`）：runner build �
 
 | 项 | 值 |
 |---|---|
-| 主机 | 1.94.101.189（华为云 `hcss-ecs-b2e2`，Ubuntu 24.04，root@22） |
-| 资源 | 2C / 1.7Gi 内存（**长期紧张**）/ 磁盘 71% |
-| 端口 | 8790（serve 默认，部署前已确认空闲） |
-| 本机 SSH | `ssh root@1.94.101.189`（人肉用 `~/.ssh/id_rsa`） |
-| CI 密钥 | `~/.ssh/mn_rt_deploy`（ed25519，公钥已在服务器 authorized_keys） |
+| 主机 | 43.143.58.89（腾讯云 `VM-0-15-ubuntu`，Ubuntu 24.04，ubuntu@22；**2026-12-09 自 1.94.101.189 迁入**） |
+| 资源 | 4C / 3.6Gi 内存 / 磁盘 40G（约 34%） |
+| 端口 | 8790（serve 默认）；同机还有 mn-ws 的 7777，80/443 被 Caddy 占用 |
+| 本机 SSH | `ssh -i ~/.ssh/43.143.58.89.pem ubuntu@43.143.58.89`（人肉） |
+| CI 密钥 | `~/.ssh/mn_cicd_deploy`（ed25519，公钥已在服务器 authorized_keys） |
+
+> ⚠️ **这台机直连 GHCR 的 pull 会卡死**（层全部下载完也在最后阶段断连，约 5-12 分钟）。
+> workflow 里 `timeout 720 docker pull` 超时后回落本地缓存——**首次部署到这台机前必须先把镜像送上去**
+> （旧机 `docker save | gzip` → 新机 `docker load`，或临时走代理），此后 CI 的 pull
+> 遇同 digest 秒过，fallback 也能兜底。换代码后的 pull 若再卡，同样靠旧镜像兜底部署
+> ——但那等于**部署了旧代码**，看到 `WARN: pull failed` 必须人工确认镜像新旧。
+
+> 历史档案：1.94.101.189（华为云，root@22，CI 密钥 `~/.ssh/mn_rt_deploy`）——服务已停，
+> 数据保留可回滚；真实数据在宿主机 `/opt/rt-server-host/data`（`mn_rt_data` Docker 卷是 11-28 前的陈旧数据）。
 
 ## Secrets 配置（一次性）
 
@@ -21,10 +30,10 @@ GitHub Actions 自动部署（`.github/workflows/deploy.yml`）：runner build �
 
 ```bash
 # SSH 部署凭据
-gh secret set HOST -b "1.94.101.189"
-gh secret set USERNAME -b "root"
+gh secret set HOST -b "43.143.58.89"
+gh secret set USERNAME -b "ubuntu"
 gh secret set PORT -b "22"
-gh secret set SSH_KEY < ~/.ssh/mn_rt_deploy
+gh secret set SSH_KEY < ~/.ssh/mn_cicd_deploy
 
 # GHCR pull 鉴权（推荐）—— 公开包匿名 pull 偶尔 401（GHCR 同步怪现象）
 # 创建 fine-grained PAT: read:packages 即可；或 classic PAT + read:packages
