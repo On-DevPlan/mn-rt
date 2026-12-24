@@ -1308,13 +1308,12 @@ async function cmdDoctor(cfg) {
   try {
     const agentPath = resolveAgentPath(cfg);
     const st = fs.statSync(agentPath);
-    ok(`注入引擎：${agentPath}`);
-    info(`大小 ${(st.size / 1024 / 1024).toFixed(2)} MB`);
-    if (process.platform !== 'win32' && !(st.mode & 0o111)) {
-      warn('二进制缺少可执行权限，启动时会自动 chmod 修复');
-    }
 
-    // 5) 实机注入测试（ping + 可选的空跑）
+    // 先 ping 拿引擎版本号（ping 应答带 version；旧版引擎没有 → 版本未知）。
+    // 放在打印「注入引擎」行之前，让路径行直接带上版本号：npx 缓存里可能躺着
+    // 旧二进制，带版本号才能一眼确认当前用的到底是哪一版。
+    let pingRes = null;
+    let pingErr = null;
     const logger = new Logger({ level: 'error', logDir: null, name: 'doctor' });
     const agent = new AgentManager({
       binaryPath: agentPath,
@@ -1325,22 +1324,43 @@ async function cmdDoctor(cfg) {
     });
     try {
       agent.start();
-      const res = await agent.send({ action: 'ping' }, 8000);
-      if (res?.ok) {
-        ok('注入引擎通信正常（stdio IPC 应答 pong）');
-      } else {
-        bad(`注入引擎应答异常：${JSON.stringify(res)}`);
-      }
+      pingRes = await agent.send({ action: 'ping' }, 8000);
     } catch (e) {
-      bad(`注入引擎无法通信：${e.message}`);
+      pingErr = e;
+    } finally {
+      try {
+        await agent.stop();
+      } catch {
+        // stop 失败不影响自检结论
+      }
+    }
+
+    const engineVersion =
+      typeof pingRes?.version === 'string' && pingRes.version ? pingRes.version : null;
+    ok(`注入引擎：${agentPath}${engineVersion ? `（v${engineVersion}）` : '（版本未知）'}`);
+    info(`大小 ${(st.size / 1024 / 1024).toFixed(2)} MB`);
+    if (process.platform !== 'win32' && !(st.mode & 0o111)) {
+      warn('二进制缺少可执行权限，启动时会自动 chmod 修复');
+    }
+    if (engineVersion && engineVersion !== pkg.version) {
+      warn(`注入引擎 v${engineVersion} 与客户端 v${pkg.version} 版本不一致（npx 缓存/旧二进制？）`);
+    }
+
+    // 5) 实机注入测试（ping）
+    if (pingErr) {
+      bad(`注入引擎无法通信：${pingErr.message}`);
       if (process.platform === 'darwin') {
         info('macOS 请检查：系统设置 → 隐私与安全性 → 辅助功能');
       }
       if (process.platform === 'linux') {
         info('Linux 请确认在 X11 会话下运行，且 DISPLAY 正确');
       }
-    } finally {
-      await agent.stop();
+    } else if (pingRes?.ok) {
+      ok(
+        `注入引擎通信正常（stdio IPC 应答 pong${engineVersion ? `，v${engineVersion}` : ''}）`,
+      );
+    } else {
+      bad(`注入引擎应答异常：${JSON.stringify(pingRes)}`);
     }
   } catch (e) {
     bad(e.message);

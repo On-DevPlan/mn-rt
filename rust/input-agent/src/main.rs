@@ -138,6 +138,11 @@ mod clipboard_image;
 mod focus;
 mod vpad;
 
+/// 注入引擎版本号：build.rs 从 client/package.json 读入（与 nx-rt 发布版本同步），
+/// 读不到时回退 Cargo.toml 的 crate 版本。ping 应答和启动日志都会带上，
+/// 供客户端 / doctor 显示「注入引擎：<path>（vX.Y.Z）」，识别 npx 缓存旧二进制。
+const AGENT_VERSION: &str = env!("INPUT_AGENT_VERSION");
+
 /// 单次注入的最大字符数。超过则分片，片间让出时间给目标程序的消息循环。
 /// 取值偏小是刻意的：部分 IDE / 终端在一口气注入大量字符时会丢字。
 /// 可用环境变量 RT_TYPE_CHUNK 覆盖（范围 1..=MAX_TYPE_CHUNK）。
@@ -1363,7 +1368,12 @@ fn handle_line(
             // 2 = hotkey 支持 kind 按住原语；旧引擎无此字段（按 1 处理），
             // Node 客户端据此把 press 降级为单击、release 跳过。
             // 注意：这里不构造 Enigo，避免在无图形环境下心跳也失败。
-            emit(json!({ "ok": true, "msg": "pong", "proto": 2 }));
+            emit(json!({
+                "ok": true,
+                "msg": "pong",
+                "proto": 2,
+                "version": AGENT_VERSION
+            }));
         }
         "focus" => {
             // 旧版焦点轮询指令的兼容保留：v0.4.0 客户端不再调用此 action，
@@ -1436,7 +1446,9 @@ fn main() {
         let _ = line_tx.send(None);
     });
 
-    log_err("input-agent started, waiting for commands on stdin");
+    log_err(&format!(
+        "input-agent v{AGENT_VERSION} started, waiting for commands on stdin"
+    ));
 
     // 文本注入节流配置：环境变量只在启动时读一次（子进程继承 Node 进程环境）。
     let pacing = TypePacing::from_env();
@@ -1744,6 +1756,22 @@ mod tests {
             serde_json::from_str(r#"{"action":"set_clipboard_image","data":"aGVsbG8="}"#)
                 .expect("parse ok");
         assert_eq!(cmd.format, None);
+    }
+
+    // ── 版本号（build.rs 从 client/package.json 注入）────────────────────
+
+    #[test]
+    fn agent_version_is_embedded() {
+        // 版本号来自 client/package.json（x.y.z），不能是空串/回退占位
+        assert!(!AGENT_VERSION.is_empty());
+        assert!(
+            AGENT_VERSION
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_digit()),
+            "AGENT_VERSION={AGENT_VERSION}"
+        );
+        assert!(AGENT_VERSION.contains('.'), "AGENT_VERSION={AGENT_VERSION}");
     }
 
     // ── 文本注入节流（标点独立成片 + RT_TYPE_CHUNK / RT_TYPE_GAP_MS）──────

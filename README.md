@@ -371,8 +371,13 @@ curl -X POST http://127.0.0.1:8899/push \
 // Rust → Node
 { "ok": true,  "msg": "input complete", "chars": 8 }
 { "ok": true,  "msg": "hotkey complete", "combo": "shift+return" }
+{ "ok": true,  "msg": "pong", "proto": 2, "version": "0.9.9" }
 { "ok": false, "msg": "错误原因" }
 ```
+
+`ping` 应答带 `proto`（协议代数）与 `version`（引擎版本，构建时由 `build.rs` 从
+`client/package.json` 读取，与 npm 包版本同步）；`nx-rt doctor` 的「注入引擎」行会显示
+`（vX.Y.Z）`，旧引擎显示「（版本未知）」——用于识别 npx 缓存里残留的旧二进制。
 
 #### 换行与组合键（v0.5.0+）
 

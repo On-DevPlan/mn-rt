@@ -57,6 +57,9 @@ class AgentManager {
     // kind=press/release「按住」原语。启动探测 + 心跳持续刷新；
     // 探测未回来前按 1 处理（宁可降级，不赌新特性）。
     this.proto = 1;
+    // 注入引擎版本号（ping 应答的 version 字段，由 build.rs 从 client/package.json
+    // 写入）；旧引擎不上报 → null。供 doctor / 排障判断是否跑着 npx 缓存里的旧二进制。
+    this.version = null;
 
     this._stdoutBuffer = '';
     /** 等待中的请求：FIFO，子进程按序应答，因此队首即当前请求 */
@@ -144,7 +147,11 @@ class AgentManager {
     this._send({ action: 'ping' }, 5000)
       .then((res) => {
         this.proto = Number.isFinite(res?.proto) ? res.proto : 1;
-        this.logger?.debug('input-agent protocol probed', { proto: this.proto });
+        this.version = typeof res?.version === 'string' && res.version ? res.version : null;
+        this.logger?.debug('input-agent protocol probed', {
+          proto: this.proto,
+          version: this.version,
+        });
       })
       .catch(() => {});
     return this.child;
@@ -209,6 +216,8 @@ class AgentManager {
       this._send({ action: 'ping' }, this.heartbeatMs)
         .then((res) => {
           if (!res?.ok) this.logger?.warn('heartbeat returned not-ok', { res });
+          // 心跳顺带刷新版本号：引擎重启后可能换了一份二进制
+          if (typeof res?.version === 'string' && res.version) this.version = res.version;
         })
         .catch((e) => {
           this.stats.timeouts += 1;

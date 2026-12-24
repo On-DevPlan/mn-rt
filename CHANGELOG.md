@@ -5,6 +5,20 @@
 
 本文件自 v0.6.1 起维护；此前版本由 git tag / commit 历史回溯补录。
 
+## [Unreleased]
+
+### feat(engine): 注入引擎携带版本号 + doctor 显示版本
+
+`nx-rt doctor` 的「注入引擎」行之前只有路径，npx 缓存里躺着旧二进制时看不出来。
+
+- **引擎版本号**：新增 `build.rs`，构建时从 `client/package.json` 读发布版本注入
+  `INPUT_AGENT_VERSION`（单一来源，发版 bump 自动跟随；单独构建回退 crate 版本）。
+  ping 应答新增 `version` 字段；启动 stderr 日志改为 `input-agent vX.Y.Z started`。
+- **doctor**：先 ping 再打印路径行 `✓ 注入引擎：<path>（vX.Y.Z）`；旧版引擎无
+  `version` 字段显示「（版本未知）」；引擎版本与客户端版本不一致时 warn。
+- **AgentManager**：启动探测与心跳记录 `version`（debug 日志带版本）。
+- 测试：cargo 新增版本号用例（56 passed）；client 全量 173 passed。
+
 ## [0.9.8] — 2026-12-24
 
 ### feat(input-agent): 标点独立成片 + 文本注入节流环境变量（微信适配）
