@@ -144,14 +144,18 @@ class AgentManager {
     // 协议能力探测：proto ≥2 的引擎会在 ping 应答里带 proto 字段。
     // 旧引擎无该字段 → 保持 proto=1，hotkey 的 press/release 自动降级
     // （见 hotkey()）。失败静默：失败只意味着这次没探到，心跳会继续刷新。
+    // 结果用 info 级上报：serve 启动输出里要能直接看到「当前跑的引擎是哪一版」
+    //（0.9.9 用 debug 级打过一次，默认日志级别下完全看不见）。
     this._send({ action: 'ping' }, 5000)
       .then((res) => {
         this.proto = Number.isFinite(res?.proto) ? res.proto : 1;
         this.version = typeof res?.version === 'string' && res.version ? res.version : null;
-        this.logger?.debug('input-agent protocol probed', {
-          proto: this.proto,
-          version: this.version,
-        });
+        this.logger?.info(
+          this.version
+            ? `注入引擎已握手（v${this.version}）`
+            : '注入引擎已握手（旧版引擎，未上报版本号）',
+          { proto: this.proto, version: this.version },
+        );
       })
       .catch(() => {});
     return this.child;

@@ -1272,7 +1272,7 @@ async function cmdDoctor(cfg) {
   const warn = (m) => lines.push(`${C.yellow}!${C.reset} ${m}`);
   const info = (m) => lines.push(`  ${C.dim}${m}${C.reset}`);
 
-  say(`\n${C.bold}RemoteType 环境自检${C.reset}\n`);
+  say(`\n${C.bold}RemoteType 环境自检 v${pkg.version}${C.reset}\n`);
 
   // 1) 运行时
   ok(`操作系统：${process.platform} ${os.release()} (${process.arch})`);
@@ -1343,7 +1343,11 @@ async function cmdDoctor(cfg) {
       warn('二进制缺少可执行权限，启动时会自动 chmod 修复');
     }
     if (engineVersion && engineVersion !== pkg.version) {
-      warn(`注入引擎 v${engineVersion} 与客户端 v${pkg.version} 版本不一致（npx 缓存/旧二进制？）`);
+      // 引擎只在 Rust 变更时重建：纯 JS 发版时两个版本号本就允许不同，
+      // 所以这里是说明而非警告；真·旧缓存要看上面的路径是否指向旧的 _npx 目录。
+      info(
+        `注入引擎由 v${engineVersion} 源码构建，客户端为 v${pkg.version}（引擎仅随 Rust 变更重建，属正常）`,
+      );
     }
 
     // 5) 实机注入测试（ping）
