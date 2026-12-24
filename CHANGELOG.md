@@ -5,7 +5,7 @@
 
 本文件自 v0.6.1 起维护；此前版本由 git tag / commit 历史回溯补录。
 
-## [Unreleased]
+## [0.9.8] — 2026-12-24
 
 ### feat(input-agent): 标点独立成片 + 文本注入节流环境变量（微信适配）
 
@@ -22,6 +22,9 @@
 - **等待预算封顶**：单条 `type_text` 片间等待累计不超过 20s，超出后剩余分片不再
   sleep（仍逐片注入），避免长文本 + 小分片撞 Node 侧 30s 请求超时。
 - 默认分片大小与延时不变；启动日志打印 `type pacing: chunk=… gap=… isolate_punct=true`。
+- **引擎**（win32/linux 捆绑二进制刷新为 CI MSVC 产物，run 51553253249，SHA256 校验通过：
+  win32 `7bd72b98…` / linux `414cfb2d…`）：新鲜度探针过（ping 正常、`RT_TYPE_CHUNK=4
+  RT_TYPE_GAP_MS=10` 启动日志生效、本地 WinForms 文本框逐字注入一致）。
 
 ## [0.9.7] — 2026-12-09
 
