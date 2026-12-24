@@ -7,6 +7,9 @@
 //!   * 每条指令向 stdout 输出一行结果 JSON；
 //!   * 解析失败或注入异常写 stderr，然后继续等待下一条指令（不退出）；
 //!   * 长文本自动分片 + 片间延时，规避部分软件的丢字符问题；
+//!   * 标点始终单独成片；可用环境变量 `RT_TYPE_CHUNK` / `RT_TYPE_GAP_MS`
+//!     进一步缩小分片、拉大片间延时（微信等自绘输入框 + 中文输入法会把
+//!     全角标点重复提交，见 `TypePacing`）；
 //!   * 收到 SIGTERM / SIGINT 时安全退出。
 //!   * 对齐模式（v0.3.0+）支持 `expect_focus` 校验：焦点漂移时拒绝注入
 //!     并回 `focus_drift` + 当前焦点，让 Node 端暂停会话保护目标输入框。
@@ -137,13 +140,28 @@ mod vpad;
 
 /// 单次注入的最大字符数。超过则分片，片间让出时间给目标程序的消息循环。
 /// 取值偏小是刻意的：部分 IDE / 终端在一口气注入大量字符时会丢字。
+/// 可用环境变量 RT_TYPE_CHUNK 覆盖（范围 1..=MAX_TYPE_CHUNK）。
 const CHUNK_SIZE: usize = 32;
+/// RT_TYPE_CHUNK 允许的上限：防环境变量写错把单片撑得过大。
+const MAX_TYPE_CHUNK: usize = 256;
 /// 分片之间的基础延时（毫秒）。
 const CHUNK_DELAY_MS: u64 = 25;
 /// 超过该长度的文本被认为「较长」，使用更高的片间延时。
 const LONG_TEXT_THRESHOLD: usize = 400;
 /// 长文本使用的片间延时（毫秒）。
 const LONG_TEXT_DELAY_MS: u64 = 45;
+/// RT_TYPE_GAP_MS 允许的上限（毫秒）：只拦明显写错的值，实际等待总量
+/// 还受 MAX_PACING_SLEEP_MS 总预算约束。
+const MAX_TYPE_GAP_MS: u64 = 5_000;
+/// 单条 type_text 的片间等待总预算（毫秒）。长文本 + 小分片 + 自定义延时
+/// 叠加时，等待总量不能撞上 Node 侧 30s 请求超时（30000ms）；预算用完后
+/// 剩余分片不再 sleep（仍逐片注入）。留约 10s 给 enigo 注入与管道往返。
+const MAX_PACING_SLEEP_MS: u64 = 20_000;
+/// 环境变量：type_text 每片最多字符数（非标点连续段），缺省 CHUNK_SIZE。
+const ENV_TYPE_CHUNK: &str = "RT_TYPE_CHUNK";
+/// 环境变量：type_text 片间延时（毫秒），缺省按文本长度走 25/45ms 策略；
+/// 显式设 0 = 不等待（标点仍然单独成片）。
+const ENV_TYPE_GAP_MS: &str = "RT_TYPE_GAP_MS";
 /// 单个分片注入失败时的重试次数。
 const CHUNK_RETRY: usize = 3;
 /// backspace 单条指令的最大次数上限（防御异常大值，10k 次 ≈ 足够清空任何合理文本）。
@@ -372,6 +390,168 @@ fn chunk_delay_ms(total: usize) -> u64 {
     }
 }
 
+/// type_text 的节流配置（v0.9.8+）。
+///
+/// 背景：微信等自绘输入框在中文输入法开启时，连续注入全角标点会被重复
+/// 提交一次（`，在` → `，，在`、`？不` → `？？不`，公开的 PC 微信自动化
+/// 实践也记录过「SendInput 逐字符中文被 IME 干扰，符号重复」）。标点始终
+/// 单独成片（见 `split_pieces`），前后各隔一次片间延时；特殊机器上还可用
+/// 环境变量进一步放慢：
+///   * `RT_TYPE_CHUNK=4`   非标点连续段每片最多 4 个字；
+///   * `RT_TYPE_GAP_MS=10` 片间等 10ms（覆盖 25/45ms 自适应策略）。
+///
+/// 两个变量只在进程启动时读一次（Node spawn 子进程时继承环境变量）。
+/// 缺省行为：分片大小与延时沿用旧版（32 字 / 25/45ms），仅新增标点独立成片。
+#[derive(Debug, Clone, Copy)]
+struct TypePacing {
+    /// 非标点连续段每片的最大字符数（≥1）。
+    chunk_size: usize,
+    /// 片间延时覆盖值；None = 沿用 25/45ms 的长文本自适应策略。
+    gap_ms: Option<u64>,
+}
+
+impl TypePacing {
+    /// 默认配置：与旧版分片大小/延时一致，仅额外启用标点独立成片。
+    fn defaults() -> Self {
+        Self {
+            chunk_size: CHUNK_SIZE,
+            gap_ms: None,
+        }
+    }
+
+    /// 从环境变量读取配置。非法值不致命：打印告警并回退默认值，注入不中断。
+    fn from_env() -> Self {
+        let (cfg, warnings) = Self::from_values(
+            std::env::var(ENV_TYPE_CHUNK).ok().as_deref(),
+            std::env::var(ENV_TYPE_GAP_MS).ok().as_deref(),
+        );
+        for w in warnings {
+            log_err(&w);
+        }
+        cfg
+    }
+
+    /// 纯函数版本（便于单测）：None / 空串视为未设置。
+    fn from_values(chunk: Option<&str>, gap: Option<&str>) -> (Self, Vec<String>) {
+        let mut cfg = Self::defaults();
+        let mut warnings = Vec::new();
+
+        if let Some(raw) = chunk.map(str::trim).filter(|s| !s.is_empty()) {
+            match raw.parse::<usize>() {
+                Ok(n) if (1..=MAX_TYPE_CHUNK).contains(&n) => cfg.chunk_size = n,
+                Ok(n) => warnings.push(format!(
+                    "{ENV_TYPE_CHUNK}={n} 超出范围 (1..={MAX_TYPE_CHUNK})，沿用默认 {CHUNK_SIZE}"
+                )),
+                Err(_) => warnings.push(format!(
+                    "{ENV_TYPE_CHUNK}={raw:?} 不是正整数，沿用默认 {CHUNK_SIZE}"
+                )),
+            }
+        }
+
+        if let Some(raw) = gap.map(str::trim).filter(|s| !s.is_empty()) {
+            match raw.parse::<u64>() {
+                Ok(n) if n <= MAX_TYPE_GAP_MS => cfg.gap_ms = Some(n),
+                Ok(n) => warnings.push(format!(
+                    "{ENV_TYPE_GAP_MS}={n} 超出范围 (0..={MAX_TYPE_GAP_MS})，沿用默认片间延时"
+                )),
+                Err(_) => warnings.push(format!(
+                    "{ENV_TYPE_GAP_MS}={raw:?} 不是非负整数，沿用默认片间延时"
+                )),
+            }
+        }
+
+        (cfg, warnings)
+    }
+
+    /// 本条文本实际使用的片间延时：环境变量优先，否则走旧的按长度自适应。
+    fn gap_for(&self, total_chars: usize) -> u64 {
+        self.gap_ms.unwrap_or_else(|| chunk_delay_ms(total_chars))
+    }
+}
+
+/// 单条 type_text 的片间等待预算：累计等待超过 MAX_PACING_SLEEP_MS 后
+/// 不再 sleep（分片注入照常进行）。防「5000 字 × 4 字/片 + 10ms」这类
+/// 组合把一条指令拖过 Node 侧 30s 请求超时。
+struct PacingBudget {
+    remaining_ms: u64,
+}
+
+impl PacingBudget {
+    fn new() -> Self {
+        Self {
+            remaining_ms: MAX_PACING_SLEEP_MS,
+        }
+    }
+
+    /// 等待 min(ms, 剩余预算)；不等待时直接返回。
+    fn sleep(&mut self, ms: u64) {
+        let wait = ms.min(self.remaining_ms);
+        if wait > 0 {
+            thread::sleep(Duration::from_millis(wait));
+            self.remaining_ms -= wait;
+        }
+    }
+}
+
+/// 判断字符是否属于「标点」：全角 CJK 标点、通用标点与 ASCII 标点。
+///
+/// 这些字符在注入时单独成片（见 `split_pieces`）。微信等自绘输入框在
+/// 中文输入法开启时会把全角标点重复提交一次；独立成片并前后隔开延时，
+/// 让标点不与相邻文字挤在同一次 SendInput / 同一批 WM_CHAR 里。
+fn is_punctuation(c: char) -> bool {
+    let cp = c as u32;
+    c.is_ascii_punctuation()
+        || matches!(
+            cp,
+            0x00B7                       // · 间隔号
+            | 0x2010..=0x2027            // — – ‘ ’ “ ” … • 等通用标点
+            | 0x2030..=0x205E            // ‰ ′ ″ ※ ‼ 等
+            | 0x3001..=0x3003            // 、 。 〃
+            | 0x3008..=0x3011            // 〈 〉 《 》 「 」 『 』 【 】
+            | 0x3014..=0x301F            // 〔 〕 〖 〗 〜 〝 〞 〟 等
+            | 0x3030 | 0x303D | 0x30FB   // 〰 〽 ・
+            | 0xFE10..=0xFE19            // 竖排标点
+            | 0xFE30..=0xFE4F            // CJK 兼容形式
+            | 0xFF01..=0xFF0F            // ！ ＂ ＃ ＄ ％ ＆ ＇ （ ） ＊ ＋ ， － ． ／
+            | 0xFF1A..=0xFF20            // ： ； ＜ ＝ ＞ ？ ＠
+            | 0xFF3B..=0xFF40            // ［ ＼ ］ ＾ ＿ ｀
+            | 0xFF5B..=0xFF65            // ｛ ｜ ｝ ～ ｟ ｠ ｡ ｢ ｣ ､ ･
+        )
+}
+
+/// 把一段已过滤的文本切成注入片：
+///   * 标点字符单独成片（连续多个标点也各占一片，`！！` → `！` + `！`）；
+///   * 其余连续文字按 `chunk_size` 切分。
+///
+/// 返回的片按顺序拼接即原文；空输入返回空 Vec。
+fn split_pieces(chars: &[char], chunk_size: usize) -> Vec<String> {
+    let chunk_size = chunk_size.max(1);
+    let mut pieces = Vec::new();
+    let mut buf = String::new();
+    let mut buf_len = 0usize;
+
+    for &c in chars {
+        if is_punctuation(c) {
+            if !buf.is_empty() {
+                pieces.push(std::mem::take(&mut buf));
+                buf_len = 0;
+            }
+            pieces.push(c.to_string());
+            continue;
+        }
+        buf.push(c);
+        buf_len += 1;
+        if buf_len >= chunk_size {
+            pieces.push(std::mem::take(&mut buf));
+            buf_len = 0;
+        }
+    }
+    if !buf.is_empty() {
+        pieces.push(buf);
+    }
+    pieces
+}
+
 /// 注入单个分片（≤ CHUNK_SIZE 个字符），失败重试 CHUNK_RETRY 次。
 /// 文本重试是安全的：enigo 报错通常意味着该片根本没送达。
 fn type_piece(enigo: &mut Enigo, piece: &str, delay_ms: u64, offset: usize) -> Result<(), String> {
@@ -396,15 +576,20 @@ fn type_piece(enigo: &mut Enigo, piece: &str, delay_ms: u64, offset: usize) -> R
 }
 
 /// 执行一次文本注入。返回注入的字符数。
-fn type_text(enigo: &mut Enigo, raw: &str, mode: EnterMode) -> Result<usize, String> {
+fn type_text(
+    enigo: &mut Enigo,
+    raw: &str,
+    mode: EnterMode,
+    pacing: &TypePacing,
+) -> Result<usize, String> {
     match mode {
-        EnterMode::Raw => type_text_raw(enigo, raw),
-        EnterMode::Enter | EnterMode::ShiftEnter => type_text_keyed_enter(enigo, raw, mode),
+        EnterMode::Raw => type_text_raw(enigo, raw, pacing),
+        EnterMode::Enter | EnterMode::ShiftEnter => type_text_keyed_enter(enigo, raw, mode, pacing),
     }
 }
 
-/// 旧版路径：'\n' 作为普通字符混在分片里注入。
-fn type_text_raw(enigo: &mut Enigo, raw: &str) -> Result<usize, String> {
+/// 旧版路径：'\n' 作为普通字符混在分片里注入（标点仍单独成片）。
+fn type_text_raw(enigo: &mut Enigo, raw: &str, pacing: &TypePacing) -> Result<usize, String> {
     // 1) 过滤不可见控制字符
     let cleaned: String = raw.chars().filter(|c| !is_droppable(*c)).collect();
     if cleaned.is_empty() {
@@ -413,23 +598,27 @@ fn type_text_raw(enigo: &mut Enigo, raw: &str) -> Result<usize, String> {
 
     let chars: Vec<char> = cleaned.chars().collect();
     let total = chars.len();
-    let delay_ms = chunk_delay_ms(total);
+    let delay_ms = pacing.gap_for(total);
+    let pieces = split_pieces(&chars, pacing.chunk_size);
+    let mut budget = PacingBudget::new();
 
-    // 2) 分片注入
+    // 2) 分片注入：标点独立成片，其余按 chunk_size 切
     let mut injected = 0usize;
-    for chunk in chars.chunks(CHUNK_SIZE) {
-        let piece: String = chunk.iter().collect();
-        type_piece(enigo, &piece, delay_ms, injected)?;
+    for (i, piece) in pieces.iter().enumerate() {
+        type_piece(enigo, piece, delay_ms, injected)?;
 
-        injected += chunk.len();
-        // 最后一片不必再等
-        if injected < total {
-            thread::sleep(Duration::from_millis(delay_ms));
+        injected += piece.chars().count();
+        // 最后一片不必再等；总等待受预算约束，长文本不会撞 30s 请求超时
+        if i + 1 < pieces.len() {
+            budget.sleep(delay_ms);
         }
     }
 
     log_err(&format!(
-        "typed {total} chars (chunk={CHUNK_SIZE}, delay={delay_ms}ms)"
+        "typed {total} chars (pieces={}, chunk={}, delay={}ms, isolate_punct=true)",
+        pieces.len(),
+        pacing.chunk_size,
+        delay_ms
     ));
     Ok(total)
 }
@@ -438,26 +627,33 @@ fn type_text_raw(enigo: &mut Enigo, raw: &str) -> Result<usize, String> {
 ///
 /// 连续多个 '\n' 会产生空段 → 对应「空行」，正好是预期语义；
 /// 只包含换行的指令（如 text="\n"）也合法：不输入字符、仅敲换行键。
-fn type_text_keyed_enter(enigo: &mut Enigo, raw: &str, mode: EnterMode) -> Result<usize, String> {
+fn type_text_keyed_enter(
+    enigo: &mut Enigo,
+    raw: &str,
+    mode: EnterMode,
+    pacing: &TypePacing,
+) -> Result<usize, String> {
     let segments: Vec<&str> = raw.split('\n').collect();
     let last = segments.len() - 1;
-    let delay_ms = chunk_delay_ms(raw.chars().filter(|c| !is_droppable(*c)).count());
+    let delay_ms = pacing.gap_for(raw.chars().filter(|c| !is_droppable(*c)).count());
+    let mut budget = PacingBudget::new();
 
     let mut injected = 0usize;
+    let mut piece_count = 0usize;
     for (i, segment) in segments.iter().enumerate() {
         // 逐段过滤：'\n' 已是分隔符，不会进入任何段
         let cleaned: String = segment.chars().filter(|c| !is_droppable(*c)).collect();
         let chars: Vec<char> = cleaned.chars().collect();
-        let chunks: Vec<&[char]> = chars.chunks(CHUNK_SIZE).collect();
+        let pieces = split_pieces(&chars, pacing.chunk_size);
+        piece_count += pieces.len();
 
-        for (j, chunk) in chunks.iter().enumerate() {
-            let piece: String = chunk.iter().collect();
-            type_piece(enigo, &piece, delay_ms, injected)?;
+        for (j, piece) in pieces.iter().enumerate() {
+            type_piece(enigo, piece, delay_ms, injected)?;
 
-            injected += chunk.len();
+            injected += piece.chars().count();
             // 段内片间照常让出时间；段尾由下面的敲键动作自然停顿，不再额外等待
-            if j + 1 < chunks.len() {
-                thread::sleep(Duration::from_millis(delay_ms));
+            if j + 1 < pieces.len() {
+                budget.sleep(delay_ms);
             }
         }
 
@@ -467,7 +663,9 @@ fn type_text_keyed_enter(enigo: &mut Enigo, raw: &str, mode: EnterMode) -> Resul
     }
 
     log_err(&format!(
-        "typed {injected} chars + {last} enter(s) (mode={mode:?})"
+        "typed {injected} chars + {last} enter(s) (mode={mode:?}, pieces={piece_count}, chunk={}, delay={}ms, isolate_punct=true)",
+        pacing.chunk_size,
+        delay_ms
     ));
     Ok(injected)
 }
@@ -824,6 +1022,7 @@ fn handle_line(
     enigo: &mut Option<Enigo>,
     vpad: &mut Option<vpad::VPadState>,
     hold: &mut Option<HeldCombo>,
+    pacing: &TypePacing,
 ) {
     let trimmed = line.trim();
     if trimmed.is_empty() {
@@ -864,7 +1063,7 @@ fn handle_line(
                 }
             };
 
-            match type_text(instance, &text, mode) {
+            match type_text(instance, &text, mode, pacing) {
                 Ok(n) => emit(json!({ "ok": true, "msg": "input complete", "chars": n })),
                 Err(reason) => {
                     log_err(&reason);
@@ -1239,6 +1438,16 @@ fn main() {
 
     log_err("input-agent started, waiting for commands on stdin");
 
+    // 文本注入节流配置：环境变量只在启动时读一次（子进程继承 Node 进程环境）。
+    let pacing = TypePacing::from_env();
+    log_err(&format!(
+        "type pacing: chunk={}, gap={}, isolate_punct=true",
+        pacing.chunk_size,
+        pacing
+            .gap_ms
+            .map_or_else(|| "auto(25/45ms)".to_string(), |n| format!("{n}ms"))
+    ));
+
     let mut enigo: Option<Enigo> = None;
     let mut vpad: Option<vpad::VPadState> = None;
     // 按住中的 hotkey 注册表：kind=press 注册、release 注销，
@@ -1274,7 +1483,7 @@ fn main() {
         }
 
         match line_rx.recv_timeout(Duration::from_millis(HOLD_POLL_MS)) {
-            Ok(Some(l)) => handle_line(&l, &mut enigo, &mut vpad, &mut hold),
+            Ok(Some(l)) => handle_line(&l, &mut enigo, &mut vpad, &mut hold, &pacing),
             Ok(None) => {
                 log_err("stdin closed, exiting");
                 break;
@@ -1535,5 +1744,123 @@ mod tests {
             serde_json::from_str(r#"{"action":"set_clipboard_image","data":"aGVsbG8="}"#)
                 .expect("parse ok");
         assert_eq!(cmd.format, None);
+    }
+
+    // ── 文本注入节流（标点独立成片 + RT_TYPE_CHUNK / RT_TYPE_GAP_MS）──────
+
+    #[test]
+    fn punctuation_detection_covers_cjk_and_ascii() {
+        for c in [
+            '，', '。', '？', '！', '、', '；', '：', '（', '）', '《', '》', '“', '”', '…', '—',
+            '·', ',', '?', '!', '.', '(', ')', ':', ';',
+        ] {
+            assert!(is_punctuation(c), "{c:?} 应判为标点");
+        }
+        // 汉字 / 字母 / 数字 / 空白 / 〇（U+3007 是数字零，不是标点）都不算标点
+        for c in ['字', 'a', 'Z', '1', ' ', '\n', '\t', '〇', '々'] {
+            assert!(!is_punctuation(c), "{c:?} 不应判为标点");
+        }
+    }
+
+    #[test]
+    fn split_pieces_isolates_every_punctuation() {
+        // 微信场景复现句：chunk=4 时标点各自独立成片
+        let chars: Vec<char> = "测试一下，在打字可以吗？不能使用？".chars().collect();
+        assert_eq!(
+            split_pieces(&chars, 4),
+            vec!["测试一下", "，", "在打字可", "以吗", "？", "不能使用", "？"]
+        );
+    }
+
+    #[test]
+    fn split_pieces_consecutive_punctuation_each_own_piece() {
+        let chars: Vec<char> = "你好！！世界".chars().collect();
+        assert_eq!(split_pieces(&chars, 32), vec!["你好", "！", "！", "世界"]);
+
+        // 开头 / 结尾的标点同样独立
+        let chars: Vec<char> = "，开头和结尾，".chars().collect();
+        assert_eq!(split_pieces(&chars, 32), vec!["，", "开头和结尾", "，"]);
+    }
+
+    #[test]
+    fn split_pieces_respects_chunk_size_for_text_only() {
+        let chars: Vec<char> = "abcdefghij".chars().collect();
+        assert_eq!(split_pieces(&chars, 4), vec!["abcd", "efgh", "ij"]);
+        assert_eq!(
+            split_pieces(&chars, 1),
+            vec!["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"]
+        );
+        assert!(split_pieces(&[], 4).is_empty());
+    }
+
+    #[test]
+    fn split_pieces_preserves_text_when_joined() {
+        let text = "测试一下，在打字可以吗？不能使用？\n第二行，带标点。";
+        let chars: Vec<char> = text.chars().collect();
+        let pieces = split_pieces(&chars, 4);
+        assert_eq!(pieces.concat(), text);
+        // 多字符片里绝不能混入标点
+        for p in &pieces {
+            if p.chars().count() > 1 {
+                assert!(p.chars().all(|c| !is_punctuation(c)), "片中含标点: {p:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn pacing_defaults_match_legacy() {
+        let (cfg, warnings) = TypePacing::from_values(None, None);
+        assert!(warnings.is_empty());
+        assert_eq!(cfg.chunk_size, CHUNK_SIZE);
+        assert_eq!(cfg.gap_ms, None);
+        // 缺省沿用旧策略：短文本 25ms，长文本 45ms
+        assert_eq!(cfg.gap_for(27), CHUNK_DELAY_MS);
+        assert_eq!(cfg.gap_for(LONG_TEXT_THRESHOLD), CHUNK_DELAY_MS);
+        assert_eq!(cfg.gap_for(LONG_TEXT_THRESHOLD + 1), LONG_TEXT_DELAY_MS);
+    }
+
+    #[test]
+    fn pacing_env_overrides_chunk_and_gap() {
+        // 特殊机器推荐组合：RT_TYPE_CHUNK=4 RT_TYPE_GAP_MS=10
+        let (cfg, warnings) = TypePacing::from_values(Some("4"), Some("10"));
+        assert!(warnings.is_empty());
+        assert_eq!(cfg.chunk_size, 4);
+        assert_eq!(cfg.gap_ms, Some(10));
+        // 覆盖值不受长文本自适应策略影响
+        assert_eq!(cfg.gap_for(5000), 10);
+    }
+
+    #[test]
+    fn pacing_env_zero_gap_is_valid() {
+        let (cfg, warnings) = TypePacing::from_values(Some(" 4 "), Some("0"));
+        assert!(warnings.is_empty());
+        assert_eq!(cfg.chunk_size, 4);
+        assert_eq!(cfg.gap_ms, Some(0));
+        assert_eq!(cfg.gap_for(27), 0);
+    }
+
+    #[test]
+    fn pacing_env_invalid_values_fall_back_with_warning() {
+        let (cfg, warnings) = TypePacing::from_values(Some("0"), Some("-1"));
+        assert_eq!(cfg.chunk_size, CHUNK_SIZE);
+        assert_eq!(cfg.gap_ms, None);
+        assert_eq!(warnings.len(), 2);
+
+        let (cfg, warnings) = TypePacing::from_values(Some("abc"), Some("1.5"));
+        assert_eq!(cfg.chunk_size, CHUNK_SIZE);
+        assert_eq!(cfg.gap_ms, None);
+        assert_eq!(warnings.len(), 2);
+
+        // 超过上限同样回退默认
+        let (cfg, warnings) = TypePacing::from_values(Some("999"), Some("6000"));
+        assert_eq!(cfg.chunk_size, CHUNK_SIZE);
+        assert_eq!(cfg.gap_ms, None);
+        assert_eq!(warnings.len(), 2);
+
+        // 空串 / 纯空白视为未设置，不告警
+        let (cfg, warnings) = TypePacing::from_values(Some(""), Some("  "));
+        assert_eq!(cfg.chunk_size, CHUNK_SIZE);
+        assert_eq!(cfg.gap_ms, None);
+        assert!(warnings.is_empty());
     }
 }
