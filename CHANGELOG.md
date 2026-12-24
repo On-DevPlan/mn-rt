@@ -5,7 +5,7 @@
 
 本文件自 v0.6.1 起维护；此前版本由 git tag / commit 历史回溯补录。
 
-## [Unreleased]
+## [0.9.9] — 2026-12-24
 
 ### feat(engine): 注入引擎携带版本号 + doctor 显示版本
 
@@ -18,6 +18,9 @@
   `version` 字段显示「（版本未知）」；引擎版本与客户端版本不一致时 warn。
 - **AgentManager**：启动探测与心跳记录 `version`（debug 日志带版本）。
 - 测试：cargo 新增版本号用例（56 passed）；client 全量 173 passed。
+- **引擎**（win32/linux 捆绑二进制刷新为 CI MSVC 产物，run 51557450907，SHA256 校验通过：
+  win32 `b5447ecb…` / linux `f2cae00a…`）：新鲜度探针过——ping 应答带 `version:0.9.9`，
+  doctor 显示 `✓ 注入引擎：<path>（v0.9.9）`。
 
 ## [0.9.8] — 2026-12-24
 
