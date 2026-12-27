@@ -5,6 +5,32 @@
 
 本文件自 v0.6.1 起维护；此前版本由 git tag / commit 历史回溯补录。
 
+## [0.9.13] — 2026-12-27
+
+### feat(rt-align): 新增重放协议能力（replay：不清理、整段再输出一遍）
+
+手机端「重放」按钮偏好关时要求「不清理电脑已有内容，直接把当前内容再输出一遍」，
+但全文快照与 mirror 等值时 diff 为 no-op（发等值快照 PC 什么都不做）。两端配合新增
+重放协议能力：
+
+- **协议**：快照明文新增可选字段 `replay: true`（严格布尔；非布尔值忽略并告警，
+  按普通快照处理）。fr 偏好关点重放时只发一条 `replay:true` 的完整文本快照，
+  不再先发空快照清 mirror。
+- **rt-align**：收到 `replay:true` 时不做 `planTransition` diff / 不回删，直接对
+  目标框整段 `type` 全文（只 emit `type` + `commit`，无 `backspace`），等于在 PC
+  当前内容后面再追加一份副本；commit 后 `mirror = 原 mirror + text`（enter 模式
+  句尾 `\n` 发送清空则归零），保证 mirror 仍是已注入内容的真实模型。仍按会话 seq
+  去重、可连续点击重复追加；busy 期间到达的排队到当前批次 commit 后按序执行，
+  失败走既有重试；空文本重放只回 ACK。
+- **不改普通快照路径**：无 `replay` 字段的普通快照仍按 mirror → desired 最小 diff
+  走，等值仍 no-op；seq 去重与 7ebb140 对齐修复、0.9.9 引擎版本上报、0.9.10 doctor
+  修正全部保留。
+- **纯 JS 变更**：Rust 源码未改动，捆绑引擎不重建（继续上报 v0.9.12 构建版本）；
+  旧 PC（< 0.9.13）忽略未知 `replay` 字段退化为普通快照（安全 no-op）。
+- 测试：`client/test/unit.js` 新增 7 条（普通等值快照 no-op、replay 整段追加与
+  mirror=原+文本、mirror 不同时也只追加不回删、replay seq 去重/连续点击/后续普通
+  diff、busy 排队、enter 换行归零、非布尔忽略 + 空文本 ACK）；`npm test` 188 通过。
+
 ## [0.9.12] — 2026-12-27
 
 ### revert(input-agent): 回退 0.9.8 标点独立成片（微信适配版）
