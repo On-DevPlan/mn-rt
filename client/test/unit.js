@@ -418,6 +418,16 @@ function sealedSync(align, text, seq, sid = 's1', phoneId = 'phone-e2e', enterMo
   );
 }
 
+/** 以手机身份密封一条 replay 快照（v0.9.13+，plain.replay = true）。 */
+function sealedReplay(align, text, seq, sid = 's1', phoneId = 'phone-e2e', enterMode) {
+  const { seal, buildAad } = require('../lib/rt-crypto');
+  const plain = { text, ts: 0, phoneId, replay: true };
+  if (enterMode) plain.enterMode = enterMode;
+  return JSON.stringify(
+    seal(align.keyPhoneToPc, buildAad(align.room, 'p2c', seq), plain, { sid, seq }),
+  );
+}
+
 test('looksLikeEnvelope 嗅探信封形状', () => {
   assert.ok(looksLikeEnvelope('{"sid":"a","seq":1,"nonce":"n","ct":"c"}'));
   assert.ok(!looksLikeEnvelope('just plain text'));
@@ -1610,6 +1620,135 @@ test('align：老手机（无 enterMode）行尾不归零（行为不变）', ()
   align.handleIncoming(sealedSync(align, '你好\n', 1));
   align.commitApplied(1, '你好\n');
   assert.strictEqual(align.mirror, '你好\n');
+});
+
+test('align：普通快照等值仍 no-op（只补 ACK，不产生任何注入 op）', () => {
+  const { align, ops, acks } = newTestAlign(vectors.input_key);
+  align.handleIncoming(sealedSync(align, '你好', 1));
+  align.commitApplied(1, '你好');
+  ops.length = 0;
+  const ackBefore = acks.length;
+  assert.strictEqual(align.handleIncoming(sealedSync(align, '你好', 2)), 'envelope');
+  assert.deepStrictEqual(ops, []);
+  assert.strictEqual(acks.length, ackBefore + 1);
+  assert.strictEqual(align.mirror, '你好');
+});
+
+// ---- replay：整段再注入一遍（v0.9.13+）----
+
+test('align：replay 强制整段重打——无 backspace、mirror 记录副本后的真实内容', () => {
+  const { align, ops } = newTestAlign(vectors.input_key);
+  align.handleIncoming(sealedSync(align, '你好', 1));
+  align.commitApplied(1, '你好');
+  ops.length = 0;
+  assert.strictEqual(align.handleIncoming(sealedReplay(align, '你好', 2)), 'envelope');
+  assert.deepStrictEqual(ops.map((o) => o.op), ['type', 'commit']);
+  assert.strictEqual(ops[0].text, '你好');
+  assert.strictEqual(ops[0].replay, true);
+  assert.strictEqual(ops[1].replay, true);
+  assert.strictEqual(align.busy, true);
+  align.commitApplied(2, '你好');
+  assert.strictEqual(align.mirror, '你好你好', '目标框多了一份副本，mirror 必须如实记录');
+  // 后续普通快照仍按 mirror 真实内容走普通 diff
+  ops.length = 0;
+  align.handleIncoming(sealedSync(align, '你好', 3));
+  assert.deepStrictEqual(ops.map((o) => o.op), ['backspace', 'commit']);
+  assert.strictEqual(ops[0].count, 2);
+});
+
+test('align：replay 不从 mirror 回删——mirror 不同文本时也只追加不删旧内容', () => {
+  const { align, ops } = newTestAlign(vectors.input_key);
+  align.handleIncoming(sealedSync(align, '旧内容', 1));
+  align.commitApplied(1, '旧内容');
+  ops.length = 0;
+  align.handleIncoming(sealedReplay(align, '新文本', 2));
+  assert.deepStrictEqual(ops.map((o) => o.op), ['type', 'commit']);
+  assert.strictEqual(ops[0].text, '新文本');
+  align.commitApplied(2, '新文本');
+  assert.strictEqual(align.mirror, '旧内容新文本');
+});
+
+test('align：replay 遵守 seq 去重、可连续点击再追加；普通等值快照仍 no-op', () => {
+  const { align, ops } = newTestAlign(vectors.input_key);
+  align.handleIncoming(sealedReplay(align, 'abc', 1));
+  assert.deepStrictEqual(ops.map((o) => o.op), ['type', 'commit']);
+  ops.length = 0;
+  align.commitApplied(1, 'abc');
+  assert.strictEqual(align.mirror, 'abc');
+  // 同 seq 重放去重
+  assert.strictEqual(align.handleIncoming(sealedReplay(align, 'abc', 1)), 'duplicate');
+  assert.deepStrictEqual(ops, []);
+  // 新 seq 再点一次重放：再追加一份
+  align.handleIncoming(sealedReplay(align, 'abc', 2));
+  assert.deepStrictEqual(ops.map((o) => o.op), ['type', 'commit']);
+  assert.strictEqual(ops[0].text, 'abc');
+  assert.strictEqual(ops[0].replay, true);
+  ops.length = 0;
+  align.commitApplied(2, 'abc');
+  assert.strictEqual(align.mirror, 'abcabc');
+  // 手机发来普通快照 abc：按 mirror=abcabc 正常 diff 回删副本
+  align.handleIncoming(sealedSync(align, 'abc', 3));
+  assert.deepStrictEqual(ops.map((o) => o.op), ['backspace', 'commit']);
+  assert.strictEqual(ops[0].count, 3);
+  ops.length = 0;
+  align.commitApplied(3, 'abc');
+  // 副本清掉后 mirror=abc，普通等值快照恢复 no-op
+  assert.strictEqual(align.mirror, 'abc');
+  align.handleIncoming(sealedSync(align, 'abc', 4));
+  assert.deepStrictEqual(ops, []);
+});
+
+test('align：busy 期间的 replay 排队到当前 commit 后执行', () => {
+  const { align, ops } = newTestAlign(vectors.input_key);
+  align.handleIncoming(sealedSync(align, 'ab', 1));
+  assert.deepStrictEqual(ops.map((o) => o.op), ['type', 'commit']);
+  // 当前计划 busy：replay 到达，不得打断/覆盖当前批次
+  assert.strictEqual(align.handleIncoming(sealedReplay(align, 'ab', 2)), 'envelope');
+  assert.strictEqual(ops.length, 2);
+  ops.length = 0;
+  align.commitApplied(1, 'ab');
+  assert.strictEqual(align.mirror, 'ab');
+  assert.deepStrictEqual(ops.map((o) => o.op), ['type', 'commit']);
+  assert.strictEqual(ops[0].text, 'ab');
+  assert.strictEqual(ops[0].replay, true);
+  align.commitApplied(2, 'ab');
+  assert.strictEqual(align.mirror, 'abab');
+});
+
+test('align：replay + enter 模式句尾换行 → 副本随发送清空，mirror 归零', () => {
+  const { align, ops } = newTestAlign(vectors.input_key);
+  align.handleIncoming(sealedSync(align, '你好', 1, 's1', 'phone-e2e', 'enter'));
+  align.commitApplied(1, '你好');
+  ops.length = 0;
+  align.handleIncoming(sealedReplay(align, '你好\n', 2, 's1', 'phone-e2e', 'enter'));
+  assert.deepStrictEqual(ops.map((o) => o.op), ['type', 'commit']);
+  assert.strictEqual(ops[0].text, '你好\n');
+  assert.strictEqual(ops[0].enterMode, 'enter');
+  align.commitApplied(2, '你好\n');
+  assert.strictEqual(align.mirror, '');
+});
+
+test('align：replay 非布尔值忽略并按普通快照处理；空文本 replay 只回 ACK', () => {
+  const { align, ops, acks } = newTestAlign(vectors.input_key);
+  const { seal, buildAad } = require('../lib/rt-crypto');
+  const env = JSON.stringify(seal(
+    align.keyPhoneToPc,
+    buildAad(align.room, 'p2c', 1),
+    { text: 'ab', ts: 0, phoneId: 'phone-e2e', replay: '1' },
+    { sid: 's1', seq: 1 },
+  ));
+  assert.strictEqual(align.handleIncoming(env), 'envelope');
+  // 不是 replay：按普通快照 diff（mirror 为空 → type ab）
+  assert.deepStrictEqual(ops.map((o) => o.op), ['type', 'commit']);
+  assert.ok(!('replay' in ops[0]));
+  ops.length = 0;
+  align.commitApplied(1, 'ab');
+  assert.strictEqual(align.mirror, 'ab');
+  const ackBefore = acks.length;
+  align.handleIncoming(sealedReplay(align, '', 2));
+  assert.deepStrictEqual(ops, []);
+  assert.strictEqual(acks.length, ackBefore + 1);
+  assert.strictEqual(align.mirror, 'ab');
 });
 
 // ================= resolveEnterMode：手机字段 > CLI 配置 > raw =================

@@ -27,6 +27,9 @@
  *   chunk 本就幂等），且不碰快照状态机。例外：会编辑输入框的纯退格热键
  *   （无修饰键 click backspace）必须回退 mirror 末位 grapheme，否则后续
  *   快照 diff 仍按旧长度计算 backspace 会多删/重放（fr 空框退格热键）。
+ *   快照明文（v0.9.13+）可携带 `replay: true`：不做 mirror → desired 的
+ *   diff/回删，直接把 text 整段再注入一遍（PC 当前内容后面追加一份副本），
+ *   commit 后 mirror = 原 mirror + text；普通快照（无 replay 字段）行为不变。
  *
  * 【img 事件（v0.7.0+ 文件模块·实时拍照）】
  *   元数据控制层 + 数据层分离的图片传输（协议详见 rt-image.js）：
@@ -233,6 +236,11 @@ class RtAlignSession extends EventEmitter {
     // 删除量不可精确推断（按住自动重复 / 带修饰键的退格 / delete）时置位，
     // 表示 mirror 与目标框可能已脱钩；仅用于排障与告警，不影响后续 best-effort diff。
     this.mirrorUncertain = false;
+    // 重放请求队列（v0.9.13+）：`replay:true` 快照不走 normal diff，直接整段
+    // 追加注入。busy 期间到达的排队，等当前批次 commit 后再按序执行；当前
+    // 在途的那条记在 _activeReplay（含派发时的 mirror 作为副本基线）。
+    this._replayQueue = [];
+    this._activeReplay = null;
 
     this.stats = {
       envelopesOk: 0, envelopesBad: 0, syncsApplied: 0, acksSent: 0, plaintextRejected: 0,
@@ -240,6 +248,7 @@ class RtAlignSession extends EventEmitter {
       vpadEvents: 0,
       imagesDone: 0, imagesIncomplete: 0,
       hotkeyMirrorBackspaces: 0,
+      replaysApplied: 0,
     };
     this.imageRx = new RtImageRx({ logger: opts.logger });
     this.imageRx.on('image-complete', ({ id, bytes }) => {
@@ -491,9 +500,37 @@ class RtAlignSession extends EventEmitter {
     this.stats.envelopesOk += 1;
     this.phoneId = typeof plain.phoneId === 'string' ? plain.phoneId : '';
     this.enterMode = ENTER_MODES.has(plain.enterMode) ? plain.enterMode : '';
-    this.desiredText = cleaned.text;
     this.desiredSeq = seq;
-    this.pendingFails = 0; // 新快照 = 新的尝试机会
+    this.pendingFails = 0; // 新快照 / 重放 = 新的尝试机会
+
+    // v0.9.13+ 重放标志：严格布尔 true 才生效；非法值忽略并告警（按普通快照处理）。
+    let isReplay = false;
+    if (plain.replay !== undefined && plain.replay !== null) {
+      if (plain.replay === true) {
+        isReplay = true;
+      } else if (plain.replay !== false) {
+        this.logger?.warn('align 忽略非法 replay 字段（仅接受布尔）', {
+          seq,
+          replay: plain.replay,
+        });
+      }
+    }
+
+    if (isReplay) {
+      // 重放是独立的整段追加动作：不进入普通快照 coalescing / diff；清掉
+      // pending desired，避免它在重放 commit 后按旧 desired 把副本回删。
+      this.desiredText = null;
+      if (cleaned.text === '') {
+        // 空文本重放 = 无操作，只回 ACK
+        this._sendAck(seq);
+        return 'envelope';
+      }
+      this._replayQueue.push({ text: cleaned.text, seq, enterMode: this.enterMode });
+      this._dispatch();
+      return 'envelope';
+    }
+
+    this.desiredText = cleaned.text;
     this._dispatch();
     return 'envelope';
   }
@@ -581,11 +618,41 @@ class RtAlignSession extends EventEmitter {
   }
 
   /**
-   * 把 mirror → desiredText 的按键计划发出去。
-   * busy 期间只更新 desiredText，commit 后自动续跑（全文快照语义下永远收敛）。
+   * 发出一个重放批次：整段 type（不回删、不看 mirror diff）+ commit。
+   * 调用方保证当前 !busy 且重放文本非空。
+   */
+  _emitReplay(item) {
+    this.busy = true;
+    this.busySince = Date.now();
+    this._activeReplay = {
+      text: item.text,
+      seq: item.seq,
+      enterMode: item.enterMode,
+      // 副本要接在「派发这一刻目标框已有内容」之后；commit 后 mirror 用
+      // baseMirror + text 记录真实目标内容，保证 mirror 仍是已注入内容模型。
+      baseMirror: this.mirror,
+    };
+    this.stats.syncsApplied += 1;
+    this.stats.replaysApplied += 1;
+    const op = { op: 'type', text: item.text, seq: item.seq, replay: true };
+    if (item.enterMode) op.enterMode = item.enterMode;
+    this.emit('op', op);
+    this.emit('op', { op: 'commit', seq: item.seq, text: item.text, replay: true });
+  }
+
+  /**
+   * 把 mirror → desiredText 的按键计划发出去（普通快照路径）；
+   * 有排队中的重放请求时优先按序执行重放（整段追加，不回删）。
+   * busy 期间只更新 desiredText / replay 队列，commit 后自动续跑。
    */
   _dispatch() {
-    if (this.busy || this.desiredText === null) return;
+    if (this.busy) return;
+    if (this._replayQueue.length > 0) {
+      const next = this._replayQueue.shift();
+      this._emitReplay(next);
+      return;
+    }
+    if (this.desiredText === null) return;
     const plan = planTransition(this.mirror, this.desiredText);
     if (plan.backspaces === 0 && plan.insert === '') {
       // 目标已达成（重复快照），仍需补 ACK 推进手机端确认
@@ -613,7 +680,7 @@ class RtAlignSession extends EventEmitter {
   // ================= 出向 / 推进 =================
 
   /**
-   * 上层确认某批按键已成功注入。推进 mirror、发 ACK、续跑剩余 desired。
+   * 上层确认某批按键已成功注入。推进 mirror、发 ACK、续跑剩余 desired / 重放。
    *
    * 发送模式（enter）下快照以 '\n' 结尾 = 手机端「发送」：目标 IM 发出消息后
    * 输入框清空，mirror 必须归零与手机端的清空对齐——否则下一条会先回删整条
@@ -622,10 +689,24 @@ class RtAlignSession extends EventEmitter {
    */
   commitApplied(seq, text) {
     if (!this.busy) return;
-    this.mirror = text;
-    if (this.enterMode === 'enter' && typeof text === 'string' && text.endsWith('\n')) {
-      this.mirror = '';
-      if (this.desiredText === text) this.desiredText = null;
+    const activeReplay = this._activeReplay;
+    this._activeReplay = null;
+    if (activeReplay) {
+      // 重放：目标框原有内容后面多了一份 text 副本（若 enter 发送导致清空则归零）
+      this.mirror = activeReplay.baseMirror + text;
+      if (
+        activeReplay.enterMode === 'enter' &&
+        typeof text === 'string' &&
+        text.endsWith('\n')
+      ) {
+        this.mirror = '';
+      }
+    } else {
+      this.mirror = text;
+      if (this.enterMode === 'enter' && typeof text === 'string' && text.endsWith('\n')) {
+        this.mirror = '';
+        if (this.desiredText === text) this.desiredText = null;
+      }
     }
     // busy 期间收到的退格热键在 commit 之后执行（队列顺序），此刻把它们的
     // 删除量从刚推进的 mirror 里扣掉，再重算下一批快照计划。
@@ -634,7 +715,12 @@ class RtAlignSession extends EventEmitter {
     this.busySince = 0;
     this.pendingFails = 0;
     this._sendAck(seq);
-    if (this.desiredText !== null && this.desiredText !== this.mirror) this._dispatch();
+    if (
+      this._replayQueue.length > 0 ||
+      (this.desiredText !== null && this.desiredText !== this.mirror)
+    ) {
+      this._dispatch();
+    }
   }
 
   /**
@@ -653,9 +739,15 @@ class RtAlignSession extends EventEmitter {
     this.pendingFails += 1;
     if (this.pendingFails <= PLAN_RETRIES) {
       this.logger?.warn('按键计划注入失败，重试', { seq, attempt: this.pendingFails });
+      if (this._activeReplay) {
+        // 重放失败：原样重试同一段 text（baseMirror 保持首次派发时的值）
+        this._emitReplay(this._activeReplay);
+        return;
+      }
       this._dispatch();
       return;
     }
+    this._activeReplay = null;
     this.logger?.error('按键计划连续注入失败，挂起等待下一条快照', {
       seq,
       attempts: this.pendingFails,

@@ -83,6 +83,12 @@ npx nx-rt serve --key MYKEY123                    # 两端用同一个 key
   仍按 seq 去重，迟到旧快照不会重放字符）；明文流量在 align 模式下一律拒绝。
   mirror/desired 记录的是与注入队列同一口径清洗后的文本（去零宽、统一换行、按
   `maxTextLength` 截断），避免 mirror 与实际注入内容永久差几个字符。
+- **重放能力（v0.9.13+）**：快照明文可带严格布尔 `replay: true`。PC 端不做
+  mirror → desired 的 diff / 回删，直接把 `text` 整段再注入一遍（在目标框当前内容
+  后面追加一份副本），commit 后 `mirror = 原 mirror + text`（enter 模式句尾 `\n`
+  发送清空则归零）；仍占会话 seq 参与去重，busy 期间到达的排队按序执行；
+  `replay` 非布尔值忽略并告警（按普通快照处理）。普通快照（无该字段）路径行为不变，
+  手机端旧版本不携带该字段完全兼容。
 
 ### 安全边界（务必阅读）
 
