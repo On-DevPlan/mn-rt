@@ -690,6 +690,162 @@ test('align：hotkey 空数组 / 非数组字段 → 按旧规则处理（向后
   assert.deepStrictEqual(ops, []);
 });
 
+// ---- 退格热键推进 mirror（fr 空框退格 / 退格快捷键）----
+
+test('align：纯退格热键回退 mirror 末位 grapheme，后续快照 diff 不再多删', () => {
+  const { align, ops } = newTestAlign(vectors.input_key);
+  align.handleIncoming(sealedSync(align, '你好世界', 1));
+  align.commitApplied(1, '你好世界');
+  ops.length = 0;
+  align.handleIncoming(sealedHotkey(align, ['backspace'], 2));
+  assert.deepStrictEqual(ops.map((o) => o.op), ['hotkey']);
+  assert.strictEqual(align.mirror, '你好世');
+  // 下一条快照按回退后的 mirror 算：只需回删 1 个（旧实现按 4 字 mirror 算 2 个）
+  ops.length = 0;
+  align.handleIncoming(sealedSync(align, '你好', 3));
+  assert.deepStrictEqual(ops.map((o) => o.op), ['backspace', 'commit']);
+  assert.strictEqual(ops[0].count, 1);
+});
+
+test('align：退格热键按 grapheme 回退（组合字符整簇只删 1 个）', () => {
+  const { align } = newTestAlign(vectors.input_key);
+  align.handleIncoming(sealedSync(align, '家庭Cafe\u0301', 1));
+  align.commitApplied(1, '家庭Cafe\u0301');
+  align.handleIncoming(sealedHotkey(align, ['backspace'], 2));
+  // 末尾 e + 组合重音是一个 grapheme cluster，整簇只删 1 个
+  assert.strictEqual(align.mirror, '家庭Caf');
+});
+
+test('align：busy 期间退格热键延后到 commit 再兑现，再重算下一批计划', () => {
+  const { align, ops } = newTestAlign(vectors.input_key);
+  align.handleIncoming(sealedSync(align, 'abcd', 1));
+  align.commitApplied(1, 'abcd');
+  ops.length = 0;
+  // 快照 abc 的计划在途（busy）；此时又收到退格热键
+  align.handleIncoming(sealedSync(align, 'abc', 2));
+  assert.strictEqual(align.busy, true);
+  align.handleIncoming(sealedHotkey(align, ['backspace'], 3));
+  // commit 前不得改动旧 mirror（在途计划是 'abcd' → 'abc'）
+  assert.strictEqual(align.mirror, 'abcd');
+  ops.length = 0;
+  align.commitApplied(2, 'abc');
+  // commit 推进 mirror='abc' 后兑现热键回退 → 'ab'；desired 仍是 'abc'，
+  // 续跑计划只补打 'c'，从真实目标框状态出发
+  assert.strictEqual(align.mirror, 'ab');
+  assert.deepStrictEqual(ops.map((o) => o.op), ['type', 'commit']);
+  assert.strictEqual(ops[0].text, 'c');
+});
+
+test('align：按住退格只估算 1 个并标 uncertain；带修饰键 / delete 不推进只告警', () => {
+  const { align } = newTestAlign(vectors.input_key);
+  align.handleIncoming(sealedSync(align, 'abcd', 1));
+  align.commitApplied(1, 'abcd');
+  align.handleIncoming(sealedHotkey(align, ['backspace'], 2, 's1', 'phone-e2e', 'press'));
+  assert.strictEqual(align.mirror, 'abc');
+  assert.strictEqual(align.mirrorUncertain, true);
+  // release 只松键，不再动 mirror
+  align.handleIncoming(sealedHotkey(align, ['backspace'], 3, 's1', 'phone-e2e', 'release'));
+  assert.strictEqual(align.mirror, 'abc');
+
+  const { align: a2 } = newTestAlign(vectors.input_key);
+  a2.handleIncoming(sealedSync(a2, 'abcd', 1));
+  a2.commitApplied(1, 'abcd');
+  a2.handleIncoming(sealedHotkey(a2, ['ctrl', 'backspace'], 2));
+  a2.handleIncoming(sealedHotkey(a2, ['delete'], 3));
+  assert.strictEqual(a2.mirror, 'abcd', '删除量不可知的热键不得猜着推进 mirror');
+  assert.strictEqual(a2.mirrorUncertain, true);
+});
+
+test('align：空框退格热键 + 未同步快照——目标框与手机文本对齐、不删前缀哨兵', () => {
+  // 目标框模型：前缀哨兵「旧」是本次会话之外已有内容；type 追加、
+  // backspace 删末尾 grapheme、hotkey backspace 删 1 个、commit 推进 mirror。
+  const { graphemes } = require('../lib/rt-diff');
+  const popGrapheme = (s, n = 1) => {
+    let gs = graphemes(s);
+    for (let i = 0; i < n && gs.length; i += 1) gs = gs.slice(0, -1);
+    return gs.join('');
+  };
+  const run = (align, ops, box) => {
+    while (ops.length) {
+      const op = ops.shift();
+      if (op.op === 'type') box += op.text;
+      else if (op.op === 'backspace') box = popGrapheme(box, op.count);
+      else if (op.op === 'hotkey' && op.key === 'backspace' && op.kind === 'click' &&
+               op.modifiers.length === 0) box = popGrapheme(box, 1);
+      else if (op.op === 'commit') align.commitApplied(op.seq, op.text);
+    }
+    return box;
+  };
+
+  const { align, ops } = newTestAlign(vectors.input_key);
+  let box = '旧';
+  // ① 手机输入「你好世界」，PC 注入到位、commit
+  align.handleIncoming(sealedSync(align, '你好世界', 1));
+  box = run(align, ops, box);
+  assert.strictEqual(box, '旧你好世界');
+  // ② 手机快速删空并按下空框退格：热键先到（debounce 的 '' 快照还没发）
+  align.handleIncoming(sealedHotkey(align, ['backspace'], 2));
+  box = run(align, ops, box);
+  assert.strictEqual(box, '旧你好世');
+  assert.strictEqual(align.mirror, '你好世');
+  // ③ 手机改打「你」：按回退后的 mirror diff，只回删 2 个 = 「旧你」
+  align.handleIncoming(sealedSync(align, '你', 3));
+  box = run(align, ops, box);
+  assert.strictEqual(box, '旧你', '前缀哨兵必须保留，手机文本「你」必须对齐');
+  assert.strictEqual(align.mirror, '你');
+});
+
+// ---- mirror 文本归一化 / 去重护栏 ----
+
+test('align：mirror 记录清洗后的实际注入文本（零宽 / \\r\\n 不再漂移）', () => {
+  const { align, ops } = newTestAlign(vectors.input_key);
+  align.handleIncoming(sealedSync(align, 'a\u200bb\r\nc', 1));
+  // 注入队列 sanitize 后的文本才是目标框真实内容
+  assert.strictEqual(ops[0].op, 'type');
+  assert.strictEqual(ops[0].text, 'ab\nc');
+  align.commitApplied(1, 'ab\nc');
+  assert.strictEqual(align.mirror, 'ab\nc');
+  ops.length = 0;
+  // 删到 'a'：mirror 4 grapheme → 回删 3（旧实现保留零宽/CR 会算成 5）
+  align.handleIncoming(sealedSync(align, 'a', 2));
+  assert.deepStrictEqual(ops.map((o) => o.op), ['backspace', 'commit']);
+  assert.strictEqual(ops[0].count, 3);
+});
+
+test('align：maxTextLength 截断口径与注入队列一致', () => {
+  const acks = [];
+  const align = new RtAlignSession({
+    key: vectors.input_key,
+    maxTextLength: 3,
+    sendAck: (e) => acks.push(e),
+  });
+  const ops = [];
+  align.on('op', (op) => ops.push(op));
+  align.handleIncoming(sealedSync(align, '一二三四五', 1));
+  assert.strictEqual(ops[0].op, 'type');
+  assert.strictEqual(ops[0].text, '一二三');
+  align.commitApplied(1, '一二三');
+  assert.strictEqual(align.mirror, '一二三');
+  align.dispose();
+});
+
+test('align：发送模式归零后旧 seq 快照仍去重——不重放字符也不重敲 Enter', () => {
+  const { align, ops } = newTestAlign(vectors.input_key);
+  align.handleIncoming(sealedSync(align, '你好\n', 1, 's1', 'phone-e2e', 'enter'));
+  align.commitApplied(1, '你好\n');
+  assert.strictEqual(align.mirror, '');
+  assert.strictEqual(align.desiredText, null);
+  ops.length = 0;
+  // 归零后旧 seq（迟到 / 重发）不得被重新受理
+  assert.strictEqual(align.handleIncoming(sealedSync(align, '你好', 1, 's1', 'phone-e2e', 'enter')), 'duplicate');
+  assert.strictEqual(align.handleIncoming(sealedSync(align, '你', 0, 's1', 'phone-e2e', 'enter')), 'duplicate');
+  assert.deepStrictEqual(ops, []);
+  // 新消息（更高 seq）照常从空 mirror 开始
+  assert.strictEqual(align.handleIncoming(sealedSync(align, '在吗\n', 2, 's1', 'phone-e2e', 'enter')), 'envelope');
+  assert.deepStrictEqual(ops.map((o) => o.op), ['type', 'commit']);
+  assert.strictEqual(ops[0].text, '在吗\n');
+});
+
 // ---- 鼠标事件（v0.6.0+ 触摸板）----
 
 const { normalizeMouseOp, normalizeVpadOp } = require('../lib/rt-align');

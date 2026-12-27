@@ -5,6 +5,38 @@
 
 本文件自 v0.6.1 起维护；此前版本由 git tag / commit 历史回溯补录。
 
+## [Unreleased]
+
+### fix(client): 对齐失准——退格热键推进 mirror / 发送归零后 seq 去重 / mirror 文本归一化
+
+手机端反馈「输入完全无法对齐：点击删除会多删几个字、输入 enter 会重放几个字符、
+输入时还会清理并删除之前的内容」。排查确认不是 v0.9.8 的标点独立成片（`split_pieces`
+拼接即原文，只影响注入节奏），而是 fr #38「空框退格 → backspace 热键」撞上 PC 侧
+mirror 盲区，另有两处既有缺口叠加放大：
+
+- **纯退格热键回退 mirror 末位 grapheme**：fr 输入框可见文本为空时按退格会发
+  `hotkey:["backspace"]`（click、无修饰键）真实删掉 PC 目标框 1 个 grapheme，但
+  `rt-align` 把 hotkey 当纯事件、mirror 不跟进。手机快速删空（防抖空快照尚未发出）
+  时热键先到，mirror 仍记旧全文 → 下一条快照按旧长度 diff 出过多 backspace，删到
+  本次输入之外甚至之前的内容；随后继续输入便出现「清理之前的 / 溢出 / 重放」。
+  现在：无修饰键 click backspace 立即回退 mirror 末位 grapheme（`graphemes` 粒度，
+  组合字符整簇算 1 个）；busy 期间到达的先计数，在 `commitApplied` / `commitFailed` /
+  看门狗里、重算下一批计划之前统一兑现。按住 `press` 只按 1 个估算并标
+  `mirrorUncertain`（OS 自动重复次数不可知）；带修饰键的退格与 `delete` 删除量不可知，
+  不猜着推进只标 uncertain 告警。
+- **发送模式归零后仍按 seq 去重**：`commitApplied` 在 enter 模式句尾 `\n` 时把
+  `desiredText` 置 null 与手机端清空对齐；旧去重条件 `seq <= desiredSeq && desiredText !== null`
+  在归零后失效，迟到 / 重发的旧 seq 快照会被按 `mirror=''` 整条重新注入（重放几个字符）。
+  改为会话内只按 `seq <= desiredSeq` 去重（换 sid 仍重置 seq 域）。
+- **mirror 记录与注入同口径的清洗文本**：`sanitize(text, { keepWhitespace: true,
+  maxLength })` 的结果同时作为 `desiredText` / mirror（去零宽字符、统一 `\r\n`、
+  按 `maxTextLength` 截断），此前 mirror 存原文而实际注入的是清洗后文本，含零宽 /
+  CRLF / 超长时二者永久差几个字符，后续删改必错位。`RtAlignSession` 新增
+  `maxTextLength` 选项，`bin/index.js` 传入 `cfg.maxTextLength`。
+- 测试：`client/test/unit.js` 新增 8 条（退格热键回退 grapheme / 组合字符整簇、
+  busy 传递延、按住与修饰键 uncertain、目标框模型验证空框退格 + 未同步快照不删前缀
+  哨兵、清洗归一化、maxTextLength 截断、发送归零后旧 seq 去重）。`npm test` 181 通过。
+
 ## [0.9.10] — 2026-12-24
 
 ### fix(client): serve 启动日志显示引擎版本 + doctor 版本展示口径修正

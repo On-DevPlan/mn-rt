@@ -72,11 +72,17 @@ npx nx-rt serve --key MYKEY123                    # 两端用同一个 key
   （经服务端按 phoneId 反向路由）；手机能解开 ACK = 端到端闭环成立。
 - **快捷键指令（v0.5.4+）**：信封明文可携带 `hotkey` 数组（末位主键、其余修饰键，
   如 `{"hotkey":["win","r"],...}` = Win+R）。它与全文快照同链路同密钥，但走
-  「事件」语义：不进 diff 状态机（不更新 mirror/desiredSeq）、**不受 seq 去重约束**
-  （重复点击重复生效）、受理即回 ACK。老版本 PC 收到无 `text` 的明文按 duplicate
+  「事件」语义：不更新 desiredSeq、**不受 seq 去重约束**（重复点击重复生效）、
+  受理即回 ACK。例外：会真实编辑输入框内容的 **无修饰键 `click` backspace / `press` backspace**
+  会同步回退 mirror 末位 grapheme（手机端空框退格映射 PC 退格；按住自动重复次数不可知时
+  只按 1 个估算并标 `mirrorUncertain`，带修饰键的退格 / `delete` 不猜着推进只标 uncertain），
+  否则 mirror 与目标框脱钩后下一条快照会多删/重放。老版本 PC 收到无 `text` 的明文按 duplicate
   丢弃，即快捷键功能对旧 PC 静默无效——向后兼容。合法键名见
   `rust/input-agent/src/main.rs` 的 `parse_key_name` / `parse_modifier_name`。
-- **防重放**：seq 单调去重；手机重启换会话号自动重置 seq 域；明文流量在 align 模式下一律拒绝。
+- **防重放**：seq 单调去重（换会话号重置 seq 域；发送模式 Enter 提交归零 mirror 后
+  仍按 seq 去重，迟到旧快照不会重放字符）；明文流量在 align 模式下一律拒绝。
+  mirror/desired 记录的是与注入队列同一口径清洗后的文本（去零宽、统一换行、按
+  `maxTextLength` 截断），避免 mirror 与实际注入内容永久差几个字符。
 
 ### 安全边界（务必阅读）
 

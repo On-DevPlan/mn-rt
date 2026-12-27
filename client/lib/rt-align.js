@@ -24,7 +24,9 @@
  *         | { img: object, ts, phoneId }
  *   phoneId 用于 PC → 手机的 ACK 反向路由（经 server.js 转发，明文元数据，不敏感）。
  *   事件（hotkey / mouse / img）在 seq 去重之前处理：重复应重复生效（img 的
- *   chunk 本就幂等），且不碰快照状态机。
+ *   chunk 本就幂等），且不碰快照状态机。例外：会编辑输入框的纯退格热键
+ *   （无修饰键 click backspace）必须回退 mirror 末位 grapheme，否则后续
+ *   快照 diff 仍按旧长度计算 backspace 会多删/重放（fr 空框退格热键）。
  *
  * 【img 事件（v0.7.0+ 文件模块·实时拍照）】
  *   元数据控制层 + 数据层分离的图片传输（协议详见 rt-image.js）：
@@ -36,7 +38,8 @@
 const EventEmitter = require('events');
 const crypto = require('crypto');
 const { deriveFromKey, buildAad, seal, open } = require('./rt-crypto');
-const { planTransition } = require('./rt-diff');
+const { planTransition, graphemes } = require('./rt-diff');
+const { sanitize, DEFAULT_MAX_LENGTH } = require('./sanitize');
 const { RtImageRx, normalizeImageOp } = require('./rt-image');
 
 const DIR_P2C = 'p2c';
@@ -216,12 +219,27 @@ class RtAlignSession extends EventEmitter {
     this.pendingFails = 0;     // 当前 desired 连续注入失败次数（成功 commit 或新快照归零）
     this.ackSeq = 0;
     this.sid = crypto.randomBytes(4).toString('hex');
+    // 与 index.js 队列注入时相同的清洗规则（keepWhitespace）：mirror 必须记录
+    // 「实际注入的文本」而不是手机端原文，否则零宽字符 / \r\n / 超长截断会让
+    // mirror 与目标框内容永久差几个 grapheme（后续 diff 多删或重放）。
+    this.maxTextLength =
+      Number.isInteger(opts.maxTextLength) && opts.maxTextLength > 0
+        ? opts.maxTextLength
+        : DEFAULT_MAX_LENGTH;
+    // 纯退格热键（无修饰键 click backspace）会真实删掉目标框末尾 1 个 grapheme，
+    // 必须同步回退 mirror，否则后续快照仍按旧 mirror 长度回删（多删到本次输入之外）。
+    // busy 期间到达的先记在这里，等 commit 后再兑现（见 _flushDeferredMirrorBackspaces）。
+    this._deferredBackspaceCount = 0;
+    // 删除量不可精确推断（按住自动重复 / 带修饰键的退格 / delete）时置位，
+    // 表示 mirror 与目标框可能已脱钩；仅用于排障与告警，不影响后续 best-effort diff。
+    this.mirrorUncertain = false;
 
     this.stats = {
       envelopesOk: 0, envelopesBad: 0, syncsApplied: 0, acksSent: 0, plaintextRejected: 0,
       mouseEvents: 0, mouseDropped: 0,
       vpadEvents: 0,
       imagesDone: 0, imagesIncomplete: 0,
+      hotkeyMirrorBackspaces: 0,
     };
     this.imageRx = new RtImageRx({ logger: opts.logger });
     this.imageRx.on('image-complete', ({ id, bytes }) => {
@@ -325,6 +343,10 @@ class RtAlignSession extends EventEmitter {
       }
       this.phoneId = typeof plain.phoneId === 'string' ? plain.phoneId : '';
       this.stats.envelopesOk += 1;
+      // 会编辑目标输入框内容的按键（纯退格）要推进 mirror，否则手机端空框退格
+      // 删掉 PC 一个字符后 mirror 仍记得旧全文，下一条快照 diff 会把多出来的
+      // 长度全回删（删到本次输入之外 / 删掉之前的文字）或重放字符。
+      this._noteHotkeyTextEffect(main, modifiers, kind, seq);
       this._sendAck(seq); // 直接回「已受理」：无按键计划需要 commit
       this.emit('op', { op: 'hotkey', key: main, modifiers, kind, seq });
       return 'envelope';
@@ -443,20 +465,119 @@ class RtAlignSession extends EventEmitter {
       this.logger?.info('input session detected', { sid, prev: this.lastSyncSid });
       this.lastSyncSid = sid;
       this.desiredSeq = 0;
-    } else if (seq <= this.desiredSeq && this.desiredText !== null) {
+    } else if (seq <= this.desiredSeq) {
+      // 只按会话内单调 seq 去重：发送模式 Enter 提交后 desiredText 归零为 null，
+      // 旧条件「desiredText !== null 才去重」在归零后放行了任何旧 seq 快照——
+      // 迟到/重发的旧快照会按 mirror='' 整条重新注入（重放字符 / 重发一次 Enter）。
       return 'duplicate';
     }
 
     if (typeof plain.text !== 'string') return 'duplicate';
 
+    // 与注入队列（index.js sanitize）保持同一口径：mirror / desired 必须是
+    // 「实际注入的文本」（去零宽字符、统一换行、超长截断），否则 mirror 与目标框
+    // 永久差几个字符，之后每次删改都会多删或重放。
+    const cleaned = sanitize(plain.text, {
+      keepWhitespace: true,
+      maxLength: this.maxTextLength,
+    });
+    if (cleaned.truncated) {
+      this.logger?.warn('align 快照文本超长已截断', {
+        originalLength: cleaned.originalLength,
+        maxLength: this.maxTextLength,
+      });
+    }
+
     this.stats.envelopesOk += 1;
     this.phoneId = typeof plain.phoneId === 'string' ? plain.phoneId : '';
     this.enterMode = ENTER_MODES.has(plain.enterMode) ? plain.enterMode : '';
-    this.desiredText = plain.text;
+    this.desiredText = cleaned.text;
     this.desiredSeq = seq;
     this.pendingFails = 0; // 新快照 = 新的尝试机会
     this._dispatch();
     return 'envelope';
+  }
+
+  /**
+   * 会改动目标输入框内容的 hotkey 对 mirror 的影响。
+   *
+   * 纯退格（无修饰键 click backspace，如 fr 虚拟字符空框退格 / 退格快捷键）
+   * 必定删掉末尾 1 个 grapheme，可以精确回退 mirror；按住（kind=press，由 OS
+   * 自动重复接管次数）按 1 个估算并标 uncertain；带修饰键的退格（Ctrl+Backspace
+   * 删词）与 delete 删除量不可知，只标 uncertain 并告警。
+   */
+  _noteHotkeyTextEffect(key, modifiers, kind, seq) {
+    const hasModifiers = modifiers.length > 0;
+    if (key === 'backspace') {
+      if (kind === 'click') {
+        if (hasModifiers) {
+          this.mirrorUncertain = true;
+          this.logger?.warn('align：带修饰键的退格热键无法精确推进 mirror', {
+            seq,
+            modifiers,
+          });
+        } else {
+          this.stats.hotkeyMirrorBackspaces += 1;
+          this._scheduleMirrorBackspaces(1);
+        }
+        return;
+      }
+      if (kind === 'press') {
+        if (!hasModifiers) {
+          this.stats.hotkeyMirrorBackspaces += 1;
+          this._scheduleMirrorBackspaces(1);
+        }
+        this.mirrorUncertain = true;
+        this.logger?.warn('align：按住退格的自动重复次数不可知，mirror 仅按 1 个估算', {
+          seq,
+          modifiers,
+        });
+      }
+      // release 只松键，不再改文本；若 press 已被估算过则无需重复处理。
+      return;
+    }
+    if (key === 'delete' && kind !== 'release') {
+      this.mirrorUncertain = true;
+      this.logger?.warn('align：delete 热键的删除位置不可知，mirror 不推进', { seq, modifiers });
+    }
+  }
+
+  /**
+   * 安排一次「PC 实际删掉末尾 1 个 grapheme」。
+   *
+   * 非 busy：此刻没有在途快照计划，队列里该热键排在后续快照之前，立即回退
+   * mirror 可让紧随其后的快照 diff 从真实内容出发。
+   * busy：在途计划尚未 commit，后来的快照会在 commitApplied 里重算计划；
+   * 先计数，等 commit 把 mirror 推进到在途文本后再统一兑现（队列顺序也是
+   * commit → 热键 → 下一批快照按键，正好对齐）。
+   */
+  _scheduleMirrorBackspaces(n) {
+    if (n <= 0) return;
+    if (this.busy) {
+      this._deferredBackspaceCount += n;
+      return;
+    }
+    this._popMirrorBackspaces(n);
+  }
+
+  /** 把 mirror 末尾回退 n 个 grapheme（空 mirror 则无操作）。 */
+  _popMirrorBackspaces(n) {
+    let left = n;
+    while (left > 0 && this.mirror) {
+      const gs = graphemes(this.mirror);
+      if (gs.length === 0) break;
+      gs.pop();
+      this.mirror = gs.join('');
+      left -= 1;
+    }
+  }
+
+  /** 兑现 busy 期间排队的热键退格（commitApplied / commitFailed / 看门狗调用）。 */
+  _flushDeferredMirrorBackspaces() {
+    if (this._deferredBackspaceCount <= 0) return;
+    const n = this._deferredBackspaceCount;
+    this._deferredBackspaceCount = 0;
+    this._popMirrorBackspaces(n);
   }
 
   /**
@@ -506,6 +627,9 @@ class RtAlignSession extends EventEmitter {
       this.mirror = '';
       if (this.desiredText === text) this.desiredText = null;
     }
+    // busy 期间收到的退格热键在 commit 之后执行（队列顺序），此刻把它们的
+    // 删除量从刚推进的 mirror 里扣掉，再重算下一批快照计划。
+    this._flushDeferredMirrorBackspaces();
     this.busy = false;
     this.busySince = 0;
     this.pendingFails = 0;
@@ -523,6 +647,9 @@ class RtAlignSession extends EventEmitter {
     if (!this.busy) return;
     this.busy = false;
     this.busySince = 0;
+    // 失败重试的按键计划会排在已入队的退格热键之后执行，先把 deferred 兑现，
+    // 让重试计划按热键删过之后的真实 mirror 计算。
+    this._flushDeferredMirrorBackspaces();
     this.pendingFails += 1;
     if (this.pendingFails <= PLAN_RETRIES) {
       this.logger?.warn('按键计划注入失败，重试', { seq, attempt: this.pendingFails });
@@ -578,6 +705,7 @@ class RtAlignSession extends EventEmitter {
     });
     this.busy = false;
     this.busySince = 0;
+    this._flushDeferredMirrorBackspaces();
     this._dispatch();
   }
 }

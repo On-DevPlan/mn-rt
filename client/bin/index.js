@@ -839,8 +839,9 @@ async function cmdServe(cfg, flags = {}) {
       }
 
       // hotkey：快捷键指令（对齐模式 v0.5.4+）。
-      // 无 mirror 推进语义：成功与否都不影响后续快照 diff，失败不重试
-      //（快捷键可能已实际触发，重发有误触风险，宁少勿多）。
+      // 无 mirror 推进语义（例外：纯退格热键已由 rt-align 在解析时回退 mirror
+      // 末位 grapheme——见 _noteHotkeyTextEffect），成功与否都不影响后续快照 diff，
+      // 失败不重试（快捷键可能已实际触发，重发有误触风险，宁少勿多）。
       // kind=press/release（v0.9.3+ 按住原语）失败同样不重试：按住的
       // release 失败会由引擎 20s 超时兜底松键，重发反而可能双重松键。
       if (item.op === 'hotkey') {
@@ -989,6 +990,7 @@ async function cmdServe(cfg, flags = {}) {
     align = new RtAlignSession({
       key,
       logger,
+      maxTextLength: cfg.maxTextLength,
       sendAck: (envelope) => serve.send({ type: 'ack', phoneId: align.phoneId, ack: envelope }),
     });
 
