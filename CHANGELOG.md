@@ -5,6 +5,24 @@
 
 本文件自 v0.6.1 起维护；此前版本由 git tag / commit 历史回溯补录。
 
+## [0.9.12] — 2026-12-27
+
+### revert(input-agent): 回退 0.9.8 标点独立成片（微信适配版）
+
+0.9.11 之后仍复现「输入重复 / 整句全量重打 / Enter 前重放 / 标点或空格触发重复」，
+owner 拍板回退 0.9.8 的标点独立成片改动（commit `9da2131`），恢复 v0.9.7 的注入行为：
+
+- **回退内容**：`split_pieces` 不再按全角 CJK 标点 / 通用标点 / ASCII 标点切分独立成片；
+  去掉 `TypePacing` / `PacingBudget` 与 `RT_TYPE_CHUNK` / `RT_TYPE_GAP_MS` 环境变量、
+  `type pacing` / `pieces/isolate_punct` 日志；`type_text` / `type_text_keyed_enter`
+  恢复为连续文本按 `CHUNK_SIZE`（32 字）分片 + 25/45ms 自适应片间延时。
+- **保留后续有效改动**：0.9.9 引擎版本上报（`build.rs` / `AGENT_VERSION` / ping `version` /
+  启动日志版本）、0.9.10 doctor 版本口径修正、0.9.11（7ebb140）rt-align 对齐修复
+  （退格热键回退 mirror / 发送归零后 seq 去重 / mirror 清洗口径）全部保留。
+- **捆绑引擎刷新**：win32-x64 / linux-x64 二进制由回退后源码经 CI MSVC 产物重建，
+  启动日志不再有 `type pacing` / `pieces` / `isolate_punct`，ping 仍上报版本号。
+- 测试：`cargo test` 与 `cd client && npm test` 全过。
+
 ## [0.9.11] — 2026-12-27
 
 ### fix(client): 对齐失准——退格热键推进 mirror / 发送归零后 seq 去重 / mirror 文本归一化
@@ -71,6 +89,8 @@ mirror 盲区，另有两处既有缺口叠加放大：
 ## [0.9.8] — 2026-12-24
 
 ### feat(input-agent): 标点独立成片 + 文本注入节流环境变量（微信适配）
+
+> 注：本版本改动已在 v0.9.12 回退（见 [0.9.12]）。
 
 现象（客户机实测，仅微信输入框复现）：注入 `测试一下，在打字可以吗？不能使用？`
 变成 `测试一下，，在打字可以吗？？不能使用？`——微信自绘输入框在中文输入法下把全角
